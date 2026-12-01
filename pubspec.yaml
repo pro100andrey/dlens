@@ -1,0 +1,26 @@
+name: dlens
+description: >-
+  Fast CLI public-API graph and contract navigator for Dart packages.
+version: 0.1.0
+repository: https://github.com/pro100andrey/dlens
+issue_tracker: https://github.com/pro100andrey/dlens/issues
+topics:
+  - cli
+  - analyzer
+  - code-navigation
+  - ai
+  - tooling
+
+environment:
+  sdk: ^3.13.5
+
+dependencies:
+  analyzer: ^14.7.0
+  yaml: ^3.1.4
+
+dev_dependencies:
+  pro_lints: ^6.2.0
+  test: ^1.25.0
+
+executables:
+  dlens:

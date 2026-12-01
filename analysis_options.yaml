@@ -1,0 +1,6 @@
+include: package:pro_lints/recommended.yaml
+
+analyzer:
+  language:
+    strict-casts: true
+    strict-raw-types: true

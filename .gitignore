@@ -1,0 +1,8 @@
+# Dart tooling outputs.
+.dart_tool/
+build/
+pubspec.lock
+
+# Editor and OS noise.
+*.swp
+.DS_Store
