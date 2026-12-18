@@ -87,7 +87,7 @@ void main() {
     test('runs map --out, show, search, tree, cache, and --verbose', () async {
       final tmp = Directory.systemTemp.createTempSync('dlens_cli_');
       try {
-        final cacheDir = '${tmp.path}/cache';
+        final cacheDir = '${tmp.path}${Platform.pathSeparator}cache';
         final outFile = '${tmp.path}/out/API.md';
 
         final mapOut = StringBuffer();
@@ -320,6 +320,94 @@ void main() {
           contains('Cleared $cachedCount cache file(s)'),
         );
 
+        // Cache JSON output for path & clear, plus plain-text info and relative
+        // --cache-dir resolution against workingDirectory.
+        cacheOut.clear();
+        expect(
+          runCli(
+            ['cache', 'path', '--json', '--cache-dir', 'rel_cache'],
+            workingDirectory: tmp.path,
+            out: cacheOut,
+          ),
+          0,
+        );
+        final pathJson =
+            jsonDecode(cacheOut.toString())! as Map<String, Object?>;
+        expect(
+          pathJson['directory'],
+          '${tmp.path}${Platform.pathSeparator}rel_cache',
+        );
+
+        cacheOut.clear();
+        expect(
+          runCli(
+            ['cache', 'info', '--cache-dir', 'rel_cache'],
+            workingDirectory: tmp.path,
+            out: cacheOut,
+          ),
+          0,
+        );
+        expect(cacheOut.toString(), contains('cache directory:'));
+
+        cacheOut.clear();
+        expect(
+          runCli(
+            ['cache', 'clear', '--json', '--cache-dir', 'rel_cache'],
+            workingDirectory: tmp.path,
+            out: cacheOut,
+          ),
+          0,
+        );
+        final clearJson =
+            jsonDecode(cacheOut.toString())! as Map<String, Object?>;
+        expect(
+          clearJson['directory'],
+          '${tmp.path}${Platform.pathSeparator}rel_cache',
+        );
+        expect(clearJson['removed'], 0);
+
+        // End-of-options `--` separator works on show and search.
+        final sepOut = StringBuffer();
+        expect(
+          runCli(
+            ['show', '--self', '--no-cache', '--', 'ApiSymbol'],
+            workingDirectory: Directory.current.path,
+            out: sepOut,
+            err: mapErr,
+          ),
+          0,
+        );
+        expect(sepOut.toString(), contains('## ApiSymbol'));
+
+        sepOut.clear();
+        expect(
+          runCli(
+            ['search', '--self', '--no-cache', '--', 'ApiSymbol'],
+            workingDirectory: Directory.current.path,
+            out: sepOut,
+            err: mapErr,
+          ),
+          0,
+        );
+        expect(sepOut.toString(), contains('## ApiSymbol'));
+
+        // Subcommand --help and validation errors.
+        for (final cmd in ['map', 'show', 'search', 'tree', 'cache']) {
+          final helpOut = StringBuffer();
+          expect(runCli([cmd, '--help'], out: helpOut), 0);
+          expect(helpOut.toString(), contains('usage: dlens $cmd'));
+        }
+        expect(
+          runCli(['show', '--edges', '0', 'ApiSymbol'], err: StringBuffer()),
+          1,
+        );
+        expect(
+          runCli(['tree', '--depth', '0', 'ApiSymbol'], err: StringBuffer()),
+          1,
+        );
+        expect(runCli(['tree', 'A', 'B'], err: StringBuffer()), 1);
+        expect(runCli(['cache', 'path', 'extra'], err: StringBuffer()), 1);
+
         // Unwritable --out path returns exit code 1 cleanly without throwing.
         final blockedPath = '${tmp.path}/existing_file';
         File(blockedPath).writeAsStringSync('lock');
@@ -340,14 +428,19 @@ void main() {
     });
 
     test('end-to-end bin/dlens.dart invocation works', () {
-      final result = Process.runSync('dart', [
-        'run',
-        'bin/dlens.dart',
-        'show',
-        'runCliAsync',
-        '--self',
-        '--no-cache',
-      ]);
+      final result = Process.runSync(
+        'dart',
+        [
+          'run',
+          'bin/dlens.dart',
+          'show',
+          'runCliAsync',
+          '--self',
+          '--no-cache',
+        ],
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      );
       expect(result.exitCode, 0, reason: '${result.stderr}');
       expect(
         '${result.stdout}',

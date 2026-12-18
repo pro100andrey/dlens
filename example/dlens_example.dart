@@ -23,5 +23,10 @@ Future<void> main() async {
         options: const SearchOptions(showDocs: true),
       ),
     )
-    ..writeln(treeReport(result.symbols, 'ApiSymbol'));
+    ..writeln(
+      searchReport(
+        result.symbols,
+        parseSearchArgs(const ['Graph', 'kind:class']),
+      ),
+    );
 }

@@ -24,8 +24,8 @@ final class ApiSymbol {
     this.deprecated,
   }) : assert(entries.isNotEmpty, 'entries must not be empty');
 
-  /// Decodes a cached [ApiSymbol]. Throws [FormatException] on any
-  /// shape mismatch so the cache loader can fall back to rebuilding.
+  /// Decodes an [ApiSymbol] from its compact JSON representation produced by
+  /// [toJson]. Throws [FormatException] on any shape or value mismatch.
   factory ApiSymbol.fromJson(Map<String, Object?> json) {
     String text(String key) {
       if (json[key] case final String value) {
@@ -84,6 +84,9 @@ final class ApiSymbol {
     }
 
     if (json['line'] case final int line) {
+      if (line < 0) {
+        throw const FormatException('api graph: line must be non-negative');
+      }
       final entries = stringList('entries');
       if (entries.isEmpty) {
         throw const FormatException('api graph: entries is empty');
@@ -172,14 +175,35 @@ final class ApiSymbol {
   /// Returns a copy of this symbol with additional [extraEntries]
   /// merged deterministically after the existing barrels.
   ///
+  /// When [extraConditions] is supplied, merges conditional export tags: if
+  /// either export path is unconditional (empty), the result becomes
+  /// unconditional; otherwise returns the deterministic union of conditions.
+  ///
   /// Derived edge lists ([subtypes], [uses], [usedBy]) are not copied; call
   /// `linkEdges` afterward if mutating an already-linked graph.
-  ApiSymbol withEntries(Iterable<String> extraEntries) {
+  ApiSymbol withEntries(
+    Iterable<String> extraEntries, {
+    Iterable<String>? extraConditions,
+  }) {
     final merged = <String>[...entries];
     for (final uri in extraEntries) {
       if (!merged.contains(uri)) {
         merged.add(uri);
       }
+    }
+    final List<String> nextConditions;
+    if (extraConditions == null) {
+      nextConditions = conditions;
+    } else if (conditions.isEmpty || extraConditions.isEmpty) {
+      nextConditions = const [];
+    } else {
+      final combined = <String>[...conditions];
+      for (final cond in extraConditions) {
+        if (!combined.contains(cond)) {
+          combined.add(cond);
+        }
+      }
+      nextConditions = combined;
     }
     return ApiSymbol(
       name: name,
@@ -194,7 +218,7 @@ final class ApiSymbol {
       references: references,
       importedPackages: importedPackages,
       prefixedTargets: prefixedTargets,
-      conditions: conditions,
+      conditions: nextConditions,
       doc: doc,
       deprecated: deprecated,
     );
@@ -211,8 +235,8 @@ final class ApiSymbol {
     return '$name (${parts.join(', ')})';
   }
 
-  /// Cache representation: derived edges ([subtypes], [uses], [usedBy]) are
-  /// omitted and always re-linked on load; empty lists are omitted for size.
+  /// Compact JSON representation: derived edges ([subtypes], [uses],
+  /// [usedBy]) are omitted and empty lists/maps are omitted for size.
   Map<String, Object?> toJson() => {
     'name': name,
     'kind': kind,

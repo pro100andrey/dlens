@@ -35,11 +35,24 @@ per invocation):
 dart install dlens
 
 # Or from a local checkout:
-dart install 'dlens@{path: .}'
+dart install "dlens@{path: .}"
 ```
 
-Ensure Dart's install bin directory (e.g. `~/.dart/install/bin` or
-`$DART_DATA_HOME/install/bin`) is on your `PATH`.
+Ensure Dart's install bin directory is on your `PATH`:
+
+- **Linux:** `~/.local/state/Dart/install/bin` (or `$XDG_STATE_HOME/Dart/install/bin`)
+- **macOS:** `~/Library/Application Support/Dart/install/bin`
+- **Windows:** `%LOCALAPPDATA%\Dart\install\bin`
+- **Custom override:** `$DART_DATA_HOME/install/bin`
+
+### Alternative: `dart pub global activate`
+
+```sh
+dart pub global activate dlens
+```
+
+Ensure `~/.pub-cache/bin` (or `%LOCALAPPDATA%\Pub\Cache\bin` on Windows) is on
+your `PATH`.
 
 ### Building manually or running from source
 
@@ -91,27 +104,32 @@ dlens map [global options] [--summary] [--out <file>] [--no-deprecated] [--json]
 ### `dlens show`
 
 Prints exact L1 contract cards for one or more named symbols in a single call.
-Supports bare (`Symbol`) and package-qualified (`pkg.Symbol`) targets.
+Supports bare (`Symbol`) and package-qualified (`pkg.Symbol`) targets, as well
+as `pkg:<substr>` / `pkg:=<exact>` scoping.
 
 ```sh
-dlens show <Symbol...> [pkg:<p>] [--edges N] [--docs] [--member-docs] \
-  [--no-deprecated] [--json]
+dlens show [global options] <Symbol...> [pkg:<p>] [--edges N] [--docs] \
+  [--member-docs] [--no-deprecated] [--json]
 ```
 
+- `--edges N` limits each edge line (`extends/implements/on`, `subtypes`,
+  `uses`, `used by`) to `N` entries (default: `15`).
 - `--docs` includes the declaration's first-paragraph doc summary.
 - `--member-docs` includes `--docs` plus on-demand single-line `///` doc
   summaries above constructors, methods, getters/setters, fields, and enum
   values (expanding same-file `{@template}`/`{@macro}` directives without
   bloating the disk cache).
+- Preserves `@internal` and `@visibleForTesting` tags on headers and members,
+  and surfaces `@deprecated` on members alongside `[DEPRECATED]` card banners
+  and deprecation notices.
 
 Sample output:
 
-```markdown
+````markdown
 ## ApiSymbol — final class in package:dlens
 - import: `package:dlens/dlens.dart`
 - source: /path/to/dlens/lib/src/model.dart:7
-- subtypes: ...
-- used by: CacheInfo, GraphResult, HierarchyResult, ...
+- used by: CachedPackage, GraphResult, HierarchyResult, ...
 ```dart
 final class ApiSymbol {
   ApiSymbol({required this.name, required this.kind, ...});
@@ -120,34 +138,42 @@ final class ApiSymbol {
   ...
 }
 ```
-```
+````
 
 ### `dlens search`
 
-Searches headers, members, barrel URIs, supertypes, and (when `--docs` is set)
-documentation summaries. All terms must match; ranking prioritizes exact name,
-prefix, camelCase/underscore boundary, substring, barrel, and body matches,
-penalizing deprecated symbols.
+Searches headers, members, barrel URIs, supertypes, and (when `--docs` or
+`--member-docs` is set) documentation summaries. All terms must match; ranking
+prioritizes exact name, prefix, camelCase/underscore boundary, substring,
+barrel, and body matches, penalizing deprecated symbols.
 
 ```sh
-dlens search <terms...> [pkg:<p>] [kind:<k>] [member:<m>] [barrel:<b>] \
-  [extends:<t>] [uses:<t>] [usedby:<t>] \
+dlens search [global options] <terms...> [pkg:<p>] [kind:<k>] [member:<m>] \
+  [barrel:<b>] [extends:<t>] [uses:<t>] [usedby:<t>] \
   [--limit N] [--edges N] [--docs] [--member-docs] [--no-deprecated] \
   [--deprecated-only] [--json]
 ```
 
+- `--limit N` controls how many full L1 contract cards are printed (default:
+  `10`, followed by up to `40` compact one-line tail matches).
+- `--edges N` caps each edge list per card (default: `15`).
+- `--no-deprecated` and `--deprecated-only` are mutually exclusive.
+
 ### `dlens tree`
 
 Prints ancestor and descendant inheritance trees for a symbol using shortest-path
-BFS traversal.
+BFS traversal (supports `Symbol`, `pkg.Symbol`, and `pkg:<p>` / `pkg:=<exact>`).
 
 ```sh
-dlens tree <Symbol> [pkg:<p>] [--depth N] [--json]
+dlens tree [global options] <Symbol> [pkg:<p>] [--depth N] [--json]
 ```
+
+- `--depth N` sets the maximum traversal depth (default: `6`).
 
 ### `dlens cache`
 
-Inspects or clears the per-package disk cache (v2).
+Inspects or clears the per-package binary disk cache. `--json` emits structured
+JSON for all three subcommands (`path`, `info`, `clear`).
 
 ```sh
 dlens cache <path|info|clear> [--cache-dir <dir>] [--json]
@@ -157,12 +183,15 @@ dlens cache <path|info|clear> [--cache-dir <dir>] [--json]
 
 Creates or updates an idempotent `<!-- dlens --> ... <!-- /dlens -->` section
 in `AGENTS.md` (or any custom `--file` such as `CLAUDE.md` / `GEMINI.md`),
-rewriting only the managed block while preserving the rest of the file.
+rewriting only the managed block while preserving the rest of the file (and
+ignoring markers inside Markdown fenced code blocks).
 
 ```sh
-dlens setup [--file <path>] [--remove] [--check] [--dry-run]
+dlens setup [--root <dir>] [--file <path>] [--remove] [--check] [--dry-run]
 ```
 
+- `--root <dir>`: Target directory for resolving relative `--file` paths
+  (defaults to `.`; unlike graph commands, `setup` does not walk upward).
 - `--file <path>`: Target Markdown file relative to `--root` (repeatable;
   defaults to `AGENTS.md`).
 - `--remove`: Remove the managed `<!-- dlens -->` section cleanly (deletes the
@@ -187,17 +216,26 @@ dlens setup [--file <path>] [--remove] [--check] [--dry-run]
 
 ### Global Options
 
-- `--root <dir>` / `--root=<dir>`: Project root or subdirectory (walks upward to
-  find `.dart_tool/package_config.json` and `pubspec.yaml`).
+By default (when none of `--packages`, `--dev`, `--self`, or `--all` are set),
+`dlens` indexes direct `dependencies` from the nearest `pubspec.yaml` (including
+all Dart Pub Workspace members), falling back to every package in
+`.dart_tool/package_config.json` if no `pubspec.yaml` is present.
+
+- `--root <dir>` / `--root=<dir>`: Project root or subdirectory. Graph commands
+  walk upward to find `.dart_tool/package_config.json` and `pubspec.yaml`;
+  `dlens setup` resolves `--file` directly relative to `--root`.
 - `--packages <a,b,c>`: Explicit comma-separated package names (repeatable).
 - `--dev`: Include direct `dev_dependencies`.
 - `--self`: Include the root (and Pub Workspace) packages themselves.
 - `--all`: Include every package in `package_config.json`.
 - `--no-cache`: Disable reading/writing the per-package disk cache.
-- `--cache-dir <dir>`: Override the global cache directory.
+- `--cache-dir <dir>`: Override the global cache directory (relative paths
+  resolve against the current working directory).
 - `--verbose`, `-v`: Print symbol count, cache hits/misses, and timing to `stderr`.
 - `--version`, `-V`: Print version and exit.
 - `--help`, `-h`: Print help and exit.
+- `--`: End of option flags; subsequent arguments are treated as positional
+  targets or search terms.
 
 ## AI Agent Workflow
 
@@ -239,7 +277,7 @@ memory or read raw files under `~/.pub-cache` first.
   (supports `pkg.Symbol`, e.g. `dlens show analyzer.CompilationUnit`; add
   `--member-docs` for method/field/enum-value doc comments).
 - Filtered search:
-  `dlens search <terms> [pkg:<p>] [kind:<k>] [member:<m>]`
+  `dlens search <terms> [pkg:<p>] [kind:<k>] [member:<m>] [barrel:<b>]`
   `[extends:<t>] [uses:<t>] [usedby:<t>] [--member-docs] --no-deprecated`
 - Inheritance hierarchy: `dlens tree <Symbol> [pkg:<p>]`
 - Only read raw source at the exact `source: path:line` from `dlens` when you
@@ -252,10 +290,17 @@ repository's own rules and checks belong outside these markers.
 
 ## Performance & Caching
 
-- **Single-read AST pipeline:** Surface tracing and symbol extraction share a
-  single parsed `CompilationUnit` and source buffer per file.
-- **Parallel cold indexing:** `runCliAsync` / `buildGraphAsync` parses
-  cache-miss packages across worker isolates bounded by CPU cores.
+- **Compact binary cache with section split:** Cache files store an
+  interned string pool and separate core symbol metadata (Section B) from
+  heavy signatures/members/references (Section C). `dlens map` and `dlens tree`
+  skip decoding Section C altogether and use selective edge linking.
+- **Snippet-sliced `--member-docs`:** On large files (`> 64 KiB`), member doc
+  extraction slices and parses only the target declaration instead of the
+  entire AST, expanding referenced `{@macro}` templates on demand.
+- **Single-read AST & LPT cold indexing:** Surface tracing skips unexported
+  `lib/src/` walks when discovering barrels, shares parsed `CompilationUnit`s
+  across extraction, and balances cold isolate batches by estimated package
+  size.
 - **Immutable SDK & pub-cache stamps:** Hosted pub-cache packages and versioned
   Flutter SDK packages skip directory walks on cache validation.
 - **Atomic cache writes:** Cache files are written to temp files and renamed

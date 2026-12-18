@@ -133,11 +133,12 @@ Map<String, ResolvedPackage>? readPackageConfig(String root) {
       final packageUri = entry['packageUri'] is String
           ? entry['packageUri']! as String
           : 'lib/';
-      final rootDirUri = _ensureDirUri(configUri.resolve(rawRootUri));
-      final libDirUri = rootDirUri.resolve(packageUri);
-      final rootPath = _uriToPath(rootDirUri);
-      final libPath = _uriToPath(libDirUri);
-      if (rootPath == null || libPath == null) {
+      final rootPath = _resolveUriToPath(configUri, rawRootUri);
+      if (rootPath == null) {
+        continue;
+      }
+      final libPath = _resolveUriToPath(Uri.directory(rootPath), packageUri);
+      if (libPath == null) {
         continue;
       }
 
@@ -278,12 +279,12 @@ void _addMapKeys(YamlNode? node, Set<String> target) {
   }
 }
 
-Uri _ensureDirUri(Uri uri) {
-  final path = uri.path;
-  if (path.endsWith('/')) {
-    return uri;
+String? _resolveUriToPath(Uri base, String reference) {
+  try {
+    return _uriToPath(base.resolve(reference));
+  } on FormatException {
+    return null;
   }
-  return uri.replace(path: '$path/');
 }
 
 String? _tryFilePathFromUri(Object? raw) {
@@ -313,7 +314,7 @@ bool _isPubCachePath(
   String? configPubCache,
   String? localAppData,
 }) {
-  final normalized = stripTrailingSep(path).replaceAll(r'\', '/');
+  final normalized = _normCompare(path);
   if (normalized.contains('/.pub-cache/') ||
       normalized.endsWith('/.pub-cache')) {
     return true;
@@ -339,6 +340,11 @@ bool _isPubCachePath(
 }
 
 bool _isInsideRoot(String normalizedPath, String root) {
-  final rootNorm = stripTrailingSep(root).replaceAll(r'\', '/');
+  final rootNorm = _normCompare(root);
   return normalizedPath == rootNorm || normalizedPath.startsWith('$rootNorm/');
+}
+
+String _normCompare(String path) {
+  final slashed = stripTrailingSep(path).replaceAll(r'\', '/');
+  return Platform.isWindows ? slashed.toLowerCase() : slashed;
 }
