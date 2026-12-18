@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dlens/dlens.dart';
+import 'package:dlens/src/paths.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -157,7 +158,8 @@ dependencies:
     );
 
     test(
-      'traces show/hide, conditional exports, part imports, and umbrella packages',
+      'traces show/hide, conditional exports, part imports, and '
+      'umbrella packages',
       () {
         final tmp = Directory.systemTemp.createTempSync('dlens_surface_');
         try {
@@ -223,7 +225,8 @@ class PartSymbol {
 }
 ''',
           );
-          // A `part of` file directly under lib/ must not be a standalone barrel.
+          // A `part of` file directly under lib/ must not be a standalone
+          // barrel.
           _writeFile(
             '${tmp.path}/umbrella/lib/orphan_part.dart',
             "part of 'umbrella.dart';\n",
@@ -441,6 +444,162 @@ set level(int v) {}
         }
       },
     );
+
+    test(
+      'resolves paths with spaces, #, and Unicode without double-encoding, '
+      'and handles cyclic conditional exports and enhanced part chains',
+      () {
+        final tmp = Directory.systemTemp.createTempSync(
+          'dlens_space #1_привет_',
+        );
+        try {
+          final cacheDir = '${tmp.path}/cache';
+          _writeFile(
+            '${tmp.path}/app/.dart_tool/package_config.json',
+            '''
+{
+  "configVersion": 2,
+  "packages": [
+    {"name": "app", "rootUri": "../", "packageUri": "lib/"},
+    {"name": "dep", "rootUri": "../../dep pkg", "packageUri": "lib/"},
+    {"name": "cyc", "rootUri": "../../cyc", "packageUri": "lib/"},
+    {"name": "outer", "rootUri": "../../outer", "packageUri": "lib/"},
+    {"name": "nested", "rootUri": "../../outer/lib/sub_pkg", "packageUri": "lib/"},
+    {"name": "gen", "rootUri": "../../gen", "packageUri": "lib/"},
+    {"name": "umb", "rootUri": "../../umb", "packageUri": "lib/"}
+  ]
+}
+''',
+          );
+          _writeFile(
+            '${tmp.path}/app/pubspec.yaml',
+            '''
+name: app
+dependencies:
+  dep: any
+  cyc: any
+  outer: any
+  nested: any
+  umb: any
+''',
+          );
+          _writeFile(
+            '${tmp.path}/dep pkg/lib/dep.dart',
+            '''
+class SpaceSymbol {}
+''',
+          );
+          // Cyclic conditional exports + rejected URI forms.
+          _writeFile(
+            '${tmp.path}/cyc/lib/cyc.dart',
+            '''
+export 'src/a.dart' if (dart.library.io) 'src/b.dart';
+export 'file:///tmp/bad.dart';
+export 'http://example.com/bad.dart';
+export '/abs/bad.dart';
+export 'package:dep/dep.dart?v=1#frag';
+part 'src/mid.dart';
+''',
+          );
+          _writeFile(
+            '${tmp.path}/cyc/lib/src/a.dart',
+            '''
+export 'b.dart' if (dart.library.io) 'a.dart';
+class CycA {}
+''',
+          );
+          _writeFile(
+            '${tmp.path}/cyc/lib/src/b.dart',
+            '''
+export 'a.dart' if (dart.library.js_interop) 'b.dart';
+class CycB {}
+''',
+          );
+          // Enhanced Dart 3.6+ nested part chain: cyc.dart -> mid.dart -> leaf.
+          _writeFile(
+            '${tmp.path}/cyc/lib/src/mid.dart',
+            '''
+part of '../cyc.dart';
+import 'package:dep/dep.dart' as d;
+part 'leaf.dart';
+''',
+          );
+          _writeFile(
+            '${tmp.path}/cyc/lib/src/leaf.dart',
+            '''
+part of 'mid.dart';
+class LeafPart {
+  d.SpaceSymbol? item;
+}
+''',
+          );
+          // Nested package NOT exported by outer: cold and warm must agree.
+          _writeFile(
+            '${tmp.path}/outer/lib/outer.dart',
+            'class OuterOnly {}\n',
+          );
+          _writeFile(
+            '${tmp.path}/outer/lib/sub_pkg/lib/nested.dart',
+            'class NestedOnly {}\n',
+          );
+          // Umbrella re-exporting a file that does not exist yet.
+          _writeFile(
+            '${tmp.path}/umb/lib/umb.dart',
+            "export 'package:gen/generated.dart';\n",
+          );
+          Directory('${tmp.path}/gen/lib').createSync(recursive: true);
+
+          final cold = buildGraph('${tmp.path}/app', cacheDir: cacheDir)!;
+          expect(cold.symbols.containsKey('dep.SpaceSymbol'), isTrue);
+          expect(cold.symbols.containsKey('cyc.CycA'), isTrue);
+          expect(cold.symbols.containsKey('cyc.CycB'), isTrue);
+          // Condition clauses must be deduplicated (`default`, not
+          // `default && default`).
+          expect(
+            cold.symbols['cyc.CycA']!.conditions,
+            everyElement(isNot(contains('default && default'))),
+          );
+          expect(cold.symbols['cyc.LeafPart']!.uses, ['dep.SpaceSymbol']);
+          expect(cold.symbols.containsKey('nested.NestedOnly'), isTrue);
+          expect(cold.symbols.containsKey('outer.NestedOnly'), isFalse);
+          expect(cold.symbols.containsKey('umb.GeneratedApi'), isFalse);
+
+          // Warm hit produces identical ownership for nested packages.
+          final warm = buildGraph('${tmp.path}/app', cacheDir: cacheDir)!;
+          expect(warm.cacheHits, 5);
+          expect(warm.symbols.containsKey('nested.NestedOnly'), isTrue);
+          expect(warm.symbols.containsKey('outer.NestedOnly'), isFalse);
+
+          // Creating the missing re-exported file invalidates umb's cache.
+          _writeFile(
+            '${tmp.path}/gen/lib/generated.dart',
+            'class GeneratedApi {}\n',
+          );
+          final afterGen = buildGraph('${tmp.path}/app', cacheDir: cacheDir)!;
+          expect(afterGen.symbols.containsKey('umb.GeneratedApi'), isTrue);
+        } finally {
+          tmp.deleteSync(recursive: true);
+        }
+      },
+    );
+
+    test('path helpers normalize POSIX //, #, ?, %, and .. cleanly', () {
+      expect(stripTrailingSep('/tmp/foo///'), '/tmp/foo');
+      expect(stripTrailingSep('/'), '/');
+      if (!Platform.isWindows) {
+        expect(
+          normalizePath('//tmp/proj/lib/../lib/a#1?b%2.dart'),
+          '/tmp/proj/lib/a#1?b%2.dart',
+        );
+        expect(
+          relativeTo('/tmp/proj/lib/a.dart', '/tmp/proj/lib/'),
+          'a.dart',
+        );
+        expect(relativeTo('/other/a.dart', '/tmp/proj/lib'), isNull);
+        expect(resolvePath('/tmp/proj', ''), '/tmp/proj');
+        expect(resolvePath('/tmp/proj', '../other'), '/tmp/other');
+      }
+    });
   });
 }
 

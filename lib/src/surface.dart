@@ -4,11 +4,14 @@ library;
 
 import 'dart:io';
 
+import 'package:analyzer/dart/analysis/features.dart';
 import 'package:analyzer/dart/analysis/utilities.dart';
 import 'package:analyzer/dart/ast/ast.dart';
 
 import 'packages.dart';
 import 'paths.dart';
+
+final _latestFeatureSet = FeatureSet.latestLanguageVersion();
 
 /// Cached pair of a parsed [CompilationUnit] and its raw [source] text so
 /// surface tracing and symbol extraction never read or parse a file twice.
@@ -209,11 +212,17 @@ PackageSurface tracePackageSurface(
     );
   }
   final normalizedLib = normalizePath(libDir.path);
-  final dartFiles = listDartFilesSafe(libDir);
+  final dartFiles = listDartFilesSafe(libDir, skipSrc: true);
+  final ownerMatcher = PathOwnerMatcher(allPackages);
+  final hasNested = ownerMatcher.hasNestedPackages(pkg.name);
 
   final entries = <({File file, String relative})>[];
   for (final file in dartFiles) {
     final normPath = normalizePath(file.path);
+    if (hasNested &&
+        ownerMatcher.ownerOf(normPath, fallback: pkg.name) != pkg.name) {
+      continue;
+    }
     final relative = relativeTo(normPath, normalizedLib);
     if (relative == null ||
         relative.startsWith('src/') ||
@@ -252,6 +261,7 @@ PackageSurface tracePackageSurface(
   final reexported = <String>{};
   final seenStates = <String>{};
   final unfilteredSeen = <String>{};
+  final activeStack = <String>{};
 
   for (final entry in entries) {
     final barrelUri = 'package:${pkg.name}/${entry.relative}';
@@ -264,11 +274,13 @@ PackageSurface tracePackageSurface(
       condition: null,
       parentLibraryPath: null,
       allPackages: allPackages,
+      ownerMatcher: ownerMatcher,
       unitCache: unitCache,
       surfaceFiles: surfaceFiles,
       reexported: reexported,
       seenStates: seenStates,
       unfilteredSeen: unfilteredSeen,
+      activeStack: activeStack,
     );
   }
 
@@ -288,14 +300,23 @@ void _traceFile({
   required String? condition,
   required String? parentLibraryPath,
   required Map<String, ResolvedPackage> allPackages,
+  required PathOwnerMatcher ownerMatcher,
   required Map<String, ParsedFile> unitCache,
   required Map<String, FileSurface> surfaceFiles,
   required Set<String> reexported,
   required Set<String> seenStates,
   required Set<String> unfilteredSeen,
+  required Set<String> activeStack,
 }) {
   final unfilteredKey = '$filePath|$barrelUri';
   if (unfilteredSeen.contains(unfilteredKey)) {
+    if (parentLibraryPath != null) {
+      surfaceFiles[filePath]?.partParents.add(parentLibraryPath);
+    }
+    return;
+  }
+  final stackKey = '$filePath|$barrelUri|${filter.key}';
+  if (activeStack.contains(stackKey)) {
     if (parentLibraryPath != null) {
       surfaceFiles[filePath]?.partParents.add(parentLibraryPath);
     }
@@ -308,93 +329,44 @@ void _traceFile({
     }
     return;
   }
-
-  final file = File(filePath);
-  if (!file.existsSync()) {
-    return;
-  }
-  final parsed = _parseCached(filePath, file, unitCache);
-  if (parsed == null) {
-    return;
-  }
-  if (condition == null && filter.shown == null && filter.hidden.isEmpty) {
-    unfilteredSeen.add(unfilteredKey);
-  }
   if (ownerPackage != rootPackage) {
     reexported.add(ownerPackage);
   }
-  final surface = surfaceFiles.putIfAbsent(
-    filePath,
-    () => FileSurface(filePath: filePath, ownerPackage: ownerPackage),
-  );
-  surface.reaches.add(BarrelReach(barrelUri, filter, condition: condition));
-  if (parentLibraryPath != null) {
-    surface.partParents.add(parentLibraryPath);
-  }
+  activeStack.add(stackKey);
 
-  for (final directive in parsed.unit.directives) {
-    if (directive is PartDirective) {
-      final uri = directive.uri.stringValue;
-      if (uri == null) {
-        continue;
-      }
-      final target = _resolveDirectiveTarget(
-        fromFile: file,
-        currentPackage: ownerPackage,
-        rawUri: uri,
-        allPackages: allPackages,
-      );
-      if (target != null) {
-        _traceFile(
-          filePath: target.path,
-          ownerPackage: target.package,
-          rootPackage: rootPackage,
-          barrelUri: barrelUri,
-          filter: filter,
-          condition: condition,
-          parentLibraryPath: parentLibraryPath ?? filePath,
-          allPackages: allPackages,
-          unitCache: unitCache,
-          surfaceFiles: surfaceFiles,
-          reexported: reexported,
-          seenStates: seenStates,
-          unfilteredSeen: unfilteredSeen,
-        );
-      }
-    } else if (directive is ExportDirective) {
-      final nextFilter = filter.combine(
-        ExportFilter.fromCombinators(directive.combinators),
-      );
-      final branches = <({String uri, String? condition})>[];
-      if (directive.configurations.isEmpty) {
-        if (directive.uri.stringValue case final String mainUri) {
-          branches.add((uri: mainUri, condition: condition));
+  try {
+    final file = File(filePath);
+    if (!file.existsSync()) {
+      return;
+    }
+    final parsed = _parseCached(filePath, file, unitCache);
+    if (parsed == null) {
+      return;
+    }
+    if (condition == null && filter.shown == null && filter.hidden.isEmpty) {
+      unfilteredSeen.add(unfilteredKey);
+    }
+    final surface = surfaceFiles.putIfAbsent(
+      filePath,
+      () => FileSurface(filePath: filePath, ownerPackage: ownerPackage),
+    );
+    surface.reaches.add(BarrelReach(barrelUri, filter, condition: condition));
+    if (parentLibraryPath != null) {
+      surface.partParents.add(parentLibraryPath);
+    }
+
+    for (final directive in parsed.unit.directives) {
+      if (directive is PartDirective) {
+        final uri = directive.uri.stringValue;
+        if (uri == null) {
+          continue;
         }
-      } else {
-        if (directive.uri.stringValue case final String mainUri) {
-          branches.add((
-            uri: mainUri,
-            condition: _combineCondition(condition, 'default'),
-          ));
-        }
-        for (final config in directive.configurations) {
-          if (config.uri.stringValue case final String condUri) {
-            branches.add((
-              uri: condUri,
-              condition: _combineCondition(
-                condition,
-                _formatConfigCondition(config),
-              ),
-            ));
-          }
-        }
-      }
-      for (final branch in branches) {
         final target = _resolveDirectiveTarget(
           fromFile: file,
           currentPackage: ownerPackage,
-          rawUri: branch.uri,
+          rawUri: uri,
           allPackages: allPackages,
+          ownerMatcher: ownerMatcher,
         );
         if (target != null) {
           _traceFile(
@@ -402,24 +374,90 @@ void _traceFile({
             ownerPackage: target.package,
             rootPackage: rootPackage,
             barrelUri: barrelUri,
-            filter: nextFilter,
-            condition: branch.condition,
-            parentLibraryPath: null,
+            filter: filter,
+            condition: condition,
+            parentLibraryPath: filePath,
             allPackages: allPackages,
+            ownerMatcher: ownerMatcher,
             unitCache: unitCache,
             surfaceFiles: surfaceFiles,
             reexported: reexported,
             seenStates: seenStates,
             unfilteredSeen: unfilteredSeen,
+            activeStack: activeStack,
           );
+        }
+      } else if (directive is ExportDirective) {
+        final nextFilter = filter.combine(
+          ExportFilter.fromCombinators(directive.combinators),
+        );
+        final branches = <({String uri, String? condition})>[];
+        if (directive.configurations.isEmpty) {
+          if (directive.uri.stringValue case final String mainUri) {
+            branches.add((uri: mainUri, condition: condition));
+          }
+        } else {
+          if (directive.uri.stringValue case final String mainUri) {
+            branches.add((
+              uri: mainUri,
+              condition: _combineCondition(condition, 'default'),
+            ));
+          }
+          for (final config in directive.configurations) {
+            if (config.uri.stringValue case final String condUri) {
+              branches.add((
+                uri: condUri,
+                condition: _combineCondition(
+                  condition,
+                  _formatConfigCondition(config),
+                ),
+              ));
+            }
+          }
+        }
+        for (final branch in branches) {
+          final target = _resolveDirectiveTarget(
+            fromFile: file,
+            currentPackage: ownerPackage,
+            rawUri: branch.uri,
+            allPackages: allPackages,
+            ownerMatcher: ownerMatcher,
+          );
+          if (target != null) {
+            _traceFile(
+              filePath: target.path,
+              ownerPackage: target.package,
+              rootPackage: rootPackage,
+              barrelUri: barrelUri,
+              filter: nextFilter,
+              condition: branch.condition,
+              parentLibraryPath: null,
+              allPackages: allPackages,
+              ownerMatcher: ownerMatcher,
+              unitCache: unitCache,
+              surfaceFiles: surfaceFiles,
+              reexported: reexported,
+              seenStates: seenStates,
+              unfilteredSeen: unfilteredSeen,
+              activeStack: activeStack,
+            );
+          }
         }
       }
     }
+  } finally {
+    activeStack.remove(stackKey);
   }
 }
 
-String _combineCondition(String? outer, String inner) =>
-    outer == null ? inner : '$outer && $inner';
+String _combineCondition(String? outer, String inner) {
+  if (outer == null || outer.isEmpty) {
+    return inner;
+  }
+  final clauses = <String>{...outer.split(' && '), inner};
+  final sorted = clauses.toList(growable: false)..sort();
+  return sorted.join(' && ');
+}
 
 String _formatConfigCondition(Configuration config) {
   final name = config.name.toSource();
@@ -432,17 +470,23 @@ String _formatConfigCondition(Configuration config) {
   required String currentPackage,
   required String rawUri,
   required Map<String, ResolvedPackage> allPackages,
+  required PathOwnerMatcher ownerMatcher,
 }) {
-  if (rawUri.startsWith('dart:')) {
+  if (rawUri.startsWith('dart:') ||
+      rawUri.contains('#') ||
+      rawUri.contains('?')) {
     return null;
   }
   if (rawUri.startsWith('package:')) {
     final slash = rawUri.indexOf('/');
-    if (slash < 0) {
+    if (slash <= 'package:'.length) {
       return null;
     }
     final targetPkgName = rawUri.substring('package:'.length, slash);
     final rel = _decodeRelativeUri(rawUri.substring(slash + 1));
+    if (rel == null) {
+      return null;
+    }
     final targetPkg = allPackages[targetPkgName];
     if (targetPkg == null) {
       return null;
@@ -454,10 +498,10 @@ String _formatConfigCondition(Configuration config) {
     }
     return (path: targetPath, package: targetPkgName);
   }
-  if (rawUri.contains('#') || rawUri.contains('?')) {
+  final relPath = _decodeRelativeUri(rawUri);
+  if (relPath == null) {
     return null;
   }
-  final relPath = _decodeRelativeUri(rawUri);
   final resolved = resolvePath(fromFile.parent.path, relPath);
   final owner = allPackages[currentPackage];
   if (owner == null) {
@@ -467,13 +511,20 @@ String _formatConfigCondition(Configuration config) {
   if (relativeTo(resolved, ownerLib) == null) {
     return null;
   }
-  return (path: resolved, package: currentPackage);
+  final actualOwner = ownerMatcher.ownerOf(resolved, fallback: currentPackage);
+  return (path: resolved, package: actualOwner);
 }
 
-String _decodeRelativeUri(String raw) {
+String? _decodeRelativeUri(String raw) {
+  if (raw.isEmpty || raw.startsWith('/')) {
+    return null;
+  }
   final parsed = Uri.tryParse(raw);
-  if (parsed == null) {
-    return raw;
+  if (parsed == null ||
+      parsed.hasScheme ||
+      parsed.hasAuthority ||
+      parsed.path.startsWith('/')) {
+    return null;
   }
   final segments = parsed.pathSegments;
   return segments.isEmpty ? parsed.path : segments.join('/');
@@ -493,6 +544,7 @@ ParsedFile? _parseCached(
     final unit = parseString(
       content: source,
       path: normalizedPath,
+      featureSet: _latestFeatureSet,
       throwIfDiagnostics: false,
     ).unit;
     final parsed = ParsedFile(unit: unit, source: source);

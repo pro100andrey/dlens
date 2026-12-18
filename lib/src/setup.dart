@@ -93,7 +93,7 @@ memory or read raw files under `~/.pub-cache` first.
   (supports `pkg.Symbol`, e.g. `dlens show analyzer.CompilationUnit`; add
   `--member-docs` for method/field/enum-value doc comments).
 - Filtered search:
-  `dlens search <terms> [pkg:<p>] [kind:<k>] [member:<m>]`
+  `dlens search <terms> [pkg:<p>] [kind:<k>] [member:<m>] [barrel:<b>]`
   `[extends:<t>] [uses:<t>] [usedby:<t>] [--member-docs] --no-deprecated`
 - Inheritance hierarchy: `dlens tree <Symbol> [pkg:<p>]`
 - Only read raw source at the exact `source: path:line` from `dlens` when you
@@ -132,8 +132,29 @@ SetupEditResult applySetupSection(
 
   final startIndices = <int>[];
   final endIndices = <int>[];
+  var fenceChar = '';
+  var fenceLen = 0;
   for (var i = 0; i < lines.length; i++) {
-    final trimmed = lines[i].trim();
+    final rawLine = lines[i];
+    final fence = _parseCodeFence(rawLine);
+    if (fence != null) {
+      if (fenceChar.isEmpty) {
+        if (fence.char != '`' || !fence.info.contains('`')) {
+          fenceChar = fence.char;
+          fenceLen = fence.length;
+        }
+      } else if (fence.char == fenceChar &&
+          fence.length >= fenceLen &&
+          fence.info.isEmpty) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+    if (fenceChar.isNotEmpty) {
+      continue;
+    }
+    final trimmed = rawLine.trim();
     if (trimmed == setupStartMarker) {
       startIndices.add(i);
     } else if (trimmed == setupEndMarker) {
@@ -293,5 +314,29 @@ SetupFileOutcome runSetupForFile(
     path: path,
     resolvedPath: targetPath,
     action: edit.action,
+    deletedEmpty: remove && edit.content.isEmpty && existing != null,
   );
+}
+
+({String char, int length, String info})? _parseCodeFence(String line) {
+  var spaces = 0;
+  while (spaces < line.length && spaces < 3 && line.codeUnitAt(spaces) == 32) {
+    spaces++;
+  }
+  if (spaces >= line.length) {
+    return null;
+  }
+  final first = line[spaces];
+  if (first != '`' && first != '~') {
+    return null;
+  }
+  var end = spaces;
+  while (end < line.length && line[end] == first) {
+    end++;
+  }
+  final len = end - spaces;
+  if (len < 3) {
+    return null;
+  }
+  return (char: first, length: len, info: line.substring(end).trim());
 }

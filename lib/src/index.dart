@@ -9,7 +9,10 @@ import 'model.dart';
 /// export variants) and centralizes import-aware target resolution for graph
 /// linking, queries, and hierarchy traversal.
 final class SymbolIndex {
-  SymbolIndex._({
+  SymbolIndex._(
+    this._byOwnPkg,
+    this._byVisiblePkg,
+    this._byLowerName, {
     required this.byKey,
     required this.keyOf,
     required this.byPkgAndName,
@@ -22,19 +25,50 @@ final class SymbolIndex {
     final keyOf = Map<ApiSymbol, String>.identity();
     final byPkgAndName = <String, List<ApiSymbol>>{};
     final byName = <String, List<ApiSymbol>>{};
+    final byOwnPkg = <String, Map<String, List<ApiSymbol>>>{};
+    final byVisiblePkg = <String, Map<String, List<ApiSymbol>>>{};
+    final visibleSeen = <String, Map<String, Set<ApiSymbol>>>{};
+    final byLowerName = <String, List<ApiSymbol>>{};
+
+    void addVisible(String pkgName, ApiSymbol node) {
+      final seenBucket = visibleSeen
+          .putIfAbsent(pkgName, () => <String, Set<ApiSymbol>>{})
+          .putIfAbsent(node.name, Set<ApiSymbol>.identity);
+      if (seenBucket.add(node)) {
+        byVisiblePkg
+            .putIfAbsent(pkgName, () => <String, List<ApiSymbol>>{})
+            .putIfAbsent(node.name, () => [])
+            .add(node);
+      }
+    }
 
     for (final entry in nodes.entries) {
       final node = entry.value;
       keyOf[node] = entry.key;
-      byPkgAndName
-          .putIfAbsent('${node.package}.${node.name}', () => [])
-          .add(
-            node,
-          );
+      final pkgBucket = byOwnPkg.putIfAbsent(
+        node.package,
+        () => <String, List<ApiSymbol>>{},
+      );
+      final perPkgList = pkgBucket.putIfAbsent(node.name, () => [])..add(node);
+      byPkgAndName.putIfAbsent(
+        '${node.package}.${node.name}',
+        () => perPkgList,
+      );
+      addVisible(node.package, node);
+      for (final barrel in node.entries) {
+        final bPkg = barrelPackage(barrel);
+        if (bPkg != null && bPkg != node.package) {
+          addVisible(bPkg, node);
+        }
+      }
       byName.putIfAbsent(node.name, () => []).add(node);
+      byLowerName.putIfAbsent(node.name.toLowerCase(), () => []).add(node);
     }
 
     return SymbolIndex._(
+      byOwnPkg,
+      byVisiblePkg,
+      byLowerName,
       byKey: byKey,
       keyOf: keyOf,
       byPkgAndName: byPkgAndName,
@@ -54,6 +88,10 @@ final class SymbolIndex {
   /// Symbols grouped by bare `name` across all packages.
   final Map<String, List<ApiSymbol>> byName;
 
+  final Map<String, Map<String, List<ApiSymbol>>> _byOwnPkg;
+  final Map<String, Map<String, List<ApiSymbol>>> _byVisiblePkg;
+  final Map<String, List<ApiSymbol>> _byLowerName;
+
   /// Returns the unique graph key for [node].
   String keyFor(ApiSymbol node) =>
       keyOf[node] ?? '${node.package}.${node.name}';
@@ -64,37 +102,51 @@ final class SymbolIndex {
     required ApiSymbol node,
     required String targetName,
   }) {
-    if (node.prefixedTargets[targetName] case final String explicitPkg) {
-      return byPkgAndName['$explicitPkg.$targetName'] ?? const [];
+    final global = byName[targetName];
+    if (global == null || global.isEmpty) {
+      return const [];
     }
-    final local = byPkgAndName['${node.package}.$targetName'];
-    if (local != null && local.isNotEmpty) {
-      return local;
+    List<ApiSymbol> singleOwner(List<ApiSymbol>? candidates) {
+      if (candidates == null || candidates.isEmpty) {
+        return const [];
+      }
+      final owner = candidates.first.package;
+      return candidates.every((s) => s.package == owner)
+          ? candidates
+          : const [];
+    }
+
+    if (node.prefixedTargets[targetName] case final String explicitPkg) {
+      return singleOwner(_byVisiblePkg[explicitPkg]?[targetName]);
+    }
+    final ownLocal = _byOwnPkg[node.package]?[targetName];
+    if (ownLocal != null && ownLocal.isNotEmpty) {
+      return ownLocal;
     }
     if (node.importedPackages.isNotEmpty) {
-      List<ApiSymbol>? matchedList;
+      final matched = <ApiSymbol>[];
+      final seen = Set<ApiSymbol>.identity();
       for (final importedPkg in node.importedPackages) {
-        final candidate = byPkgAndName['$importedPkg.$targetName'];
+        final candidate = _byVisiblePkg[importedPkg]?[targetName];
         if (candidate != null && candidate.isNotEmpty) {
-          if (matchedList != null) {
-            // Ambiguous across multiple imported packages.
-            return const [];
+          for (final sym in candidate) {
+            if (seen.add(sym)) {
+              matched.add(sym);
+            }
           }
-          matchedList = candidate;
         }
       }
-      if (matchedList != null) {
-        return matchedList;
+      if (matched.isNotEmpty) {
+        return singleOwner(matched);
       }
     }
-    final global = byName[targetName];
-    if (global != null && global.isNotEmpty) {
-      final firstPkg = global.first.package;
-      if (global.every((candidate) => candidate.package == firstPkg)) {
-        return global;
-      }
+    final reexportedLocal = singleOwner(
+      _byVisiblePkg[node.package]?[targetName],
+    );
+    if (reexportedLocal.isNotEmpty) {
+      return reexportedLocal;
     }
-    return const [];
+    return singleOwner(global);
   }
 
   /// Resolves an edge label [edgeRef] (`Name` or `package.Name`) originating
@@ -106,7 +158,7 @@ final class SymbolIndex {
     if (edgeRef.contains('.')) {
       return byPkgAndName[edgeRef] ?? const [];
     }
-    final local = byPkgAndName['$fromPackage.$edgeRef'];
+    final local = _byOwnPkg[fromPackage]?[edgeRef];
     if (local != null && local.isNotEmpty) {
       return local;
     }
@@ -130,13 +182,14 @@ final class SymbolIndex {
     final dot = lowerSpec.indexOf('.');
     final pkgPart = dot > 0 ? lowerSpec.substring(0, dot) : null;
     final namePart = dot > 0 ? lowerSpec.substring(dot + 1) : lowerSpec;
+    final candidates = _byLowerName[namePart];
+    if (candidates == null || candidates.isEmpty) {
+      return const [];
+    }
     final pkgFilters = pkgs.map((p) => p.toLowerCase()).toList(growable: false);
 
     final out = <ApiSymbol>[];
-    for (final node in byKey.values) {
-      if (node.name.toLowerCase() != namePart) {
-        continue;
-      }
+    for (final node in candidates) {
       if (pkgPart != null && !matchesPackage(node, '=$pkgPart')) {
         continue;
       }
@@ -146,13 +199,15 @@ final class SymbolIndex {
       }
       out.add(node);
     }
-    out.sort((a, b) {
-      final byPkg = a.package.compareTo(b.package);
-      if (byPkg != 0) {
-        return byPkg;
-      }
-      return keyFor(a).compareTo(keyFor(b));
-    });
+    if (out.length > 1) {
+      out.sort((a, b) {
+        final byPkg = a.package.compareTo(b.package);
+        if (byPkg != 0) {
+          return byPkg;
+        }
+        return keyFor(a).compareTo(keyFor(b));
+      });
+    }
     return out;
   }
 

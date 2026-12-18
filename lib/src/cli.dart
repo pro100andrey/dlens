@@ -1,6 +1,7 @@
 /// CLI dispatcher for `dlens` (synchronous and async parallel entrypoints).
 library;
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'cache.dart';
@@ -46,20 +47,21 @@ const _mapUsage =
     '  (relative to the current directory).\n';
 
 const _showUsage =
-    'usage: dlens show <Symbol...> [pkg:<p>] [--edges N] [--docs] '
-    '[--member-docs]\n'
-    '         [--no-deprecated] [--json]\n'
+    'usage: dlens show [global options] <Symbol...> [pkg:<p>] [--edges N]\n'
+    '         [--docs] [--member-docs] [--no-deprecated] [--json]\n'
     '  Print exact contract cards for one or more symbols (supports '
     'pkg.Symbol).\n';
 
 const _searchUsage =
-    'usage: dlens search <terms...> [pkg:<p>] [kind:<k>] [member:<m>]\n'
-    '         [barrel:<b>] [extends:<t>] [uses:<t>] [usedby:<t>]\n'
+    'usage: dlens search [global options] <terms...> [pkg:<p>] [kind:<k>]\n'
+    '         [member:<m>] [barrel:<b>] [extends:<t>] [uses:<t>] '
+    '[usedby:<t>]\n'
     '         [--limit N] [--edges N] [--docs] [--member-docs]\n'
     '         [--no-deprecated] [--deprecated-only] [--json]\n';
 
 const _treeUsage =
-    'usage: dlens tree <Symbol> [pkg:<p>] [--depth N] [--json]\n'
+    'usage: dlens tree [global options] <Symbol> [pkg:<p>] [--depth N] '
+    '[--json]\n'
     '  Print supertypes and subtype tree for <Symbol> (supports pkg.Symbol).\n';
 
 const _cacheUsage =
@@ -67,7 +69,7 @@ const _cacheUsage =
     '  Inspect or clear the per-package symbol cache.\n';
 
 const _setupUsage =
-    'usage: dlens setup [global options] [--file <path>] [--remove]\n'
+    'usage: dlens setup [--root <dir>] [--file <path>] [--remove]\n'
     '         [--check] [--dry-run]\n'
     '  Create or update the <!-- dlens --> section in AGENTS.md '
     '(or --file).\n'
@@ -97,7 +99,9 @@ int runCli(
     task.root,
     selection: task.selection,
     useCache: task.globals.useCache,
-    cacheDir: task.globals.cacheDir,
+    cacheDir: task.cacheDir,
+    linkMode: task.linkMode,
+    includeDetails: task.includeDetails,
   );
   return _finishGraphCommand(
     task: task,
@@ -132,7 +136,9 @@ Future<int> runCliAsync(
     task.root,
     selection: task.selection,
     useCache: task.globals.useCache,
-    cacheDir: task.globals.cacheDir,
+    cacheDir: task.cacheDir,
+    linkMode: task.linkMode,
+    includeDetails: task.includeDetails,
   );
   return _finishGraphCommand(
     task: task,
@@ -147,19 +153,25 @@ final class _GraphCommandTask {
     required this.root,
     required this.workingDir,
     required this.globals,
+    required this.cacheDir,
     required this.selection,
     required this.render,
     this.outFile,
     this.excludeDeprecated = false,
+    this.linkMode = GraphLinkMode.full,
+    this.includeDetails = true,
   });
 
   final String root;
   final String workingDir;
   final _GlobalArgs globals;
+  final String? cacheDir;
   final PackageSelection selection;
   final String Function(GraphResult graph) render;
   final String? outFile;
   final bool excludeDeprecated;
+  final GraphLinkMode linkMode;
+  final bool includeDetails;
 }
 
 ({int? exitCode, _GraphCommandTask? task}) _prepareCli(
@@ -192,12 +204,16 @@ final class _GraphCommandTask {
 
   final command = first;
   final subArgs = rest.skip(1).toList(growable: false);
+  final workingDir = normalizePath(workingDirectory ?? Directory.current.path);
+  final resolvedCacheDir = parsedGlobals.cacheDir == null
+      ? null
+      : resolvePath(workingDir, parsedGlobals.cacheDir!);
 
   if (command == 'cache') {
     return (
       exitCode: _runCache(
         subArgs: subArgs,
-        globals: parsedGlobals,
+        cacheDir: resolvedCacheDir,
         outSink: outSink,
         errSink: errSink,
       ),
@@ -217,7 +233,6 @@ final class _GraphCommandTask {
     );
   }
 
-  final workingDir = normalizePath(workingDirectory ?? Directory.current.path);
   final root = _resolveRoot(parsedGlobals.root, workingDir);
   final selection = PackageSelection(
     explicit: parsedGlobals.packages,
@@ -233,6 +248,7 @@ final class _GraphCommandTask {
         root: root,
         workingDir: workingDir,
         globals: parsedGlobals,
+        cacheDir: resolvedCacheDir,
         selection: selection,
         outSink: outSink,
         errSink: errSink,
@@ -243,6 +259,7 @@ final class _GraphCommandTask {
         root: root,
         workingDir: workingDir,
         globals: parsedGlobals,
+        cacheDir: resolvedCacheDir,
         selection: selection,
         outSink: outSink,
         errSink: errSink,
@@ -253,6 +270,7 @@ final class _GraphCommandTask {
         root: root,
         workingDir: workingDir,
         globals: parsedGlobals,
+        cacheDir: resolvedCacheDir,
         selection: selection,
         outSink: outSink,
         errSink: errSink,
@@ -263,6 +281,7 @@ final class _GraphCommandTask {
         root: root,
         workingDir: workingDir,
         globals: parsedGlobals,
+        cacheDir: resolvedCacheDir,
         selection: selection,
         outSink: outSink,
         errSink: errSink,
@@ -325,6 +344,7 @@ int _finishGraphCommand({
   required String root,
   required String workingDir,
   required _GlobalArgs globals,
+  required String? cacheDir,
   required PackageSelection selection,
   required StringSink outSink,
   required StringSink errSink,
@@ -336,6 +356,13 @@ int _finishGraphCommand({
 
   for (var i = 0; i < subArgs.length; i++) {
     final arg = subArgs[i];
+    if (arg == '--') {
+      if (i + 1 < subArgs.length) {
+        errSink.writeln('error: unknown argument "${subArgs[i + 1]}" for map');
+        return (exitCode: 1, task: null);
+      }
+      break;
+    }
     if (arg == '--help' || arg == '-h') {
       outSink.write(_mapUsage);
       return (exitCode: 0, task: null);
@@ -372,9 +399,12 @@ int _finishGraphCommand({
       root: root,
       workingDir: workingDir,
       globals: globals,
+      cacheDir: cacheDir,
       selection: selection,
       outFile: outFile,
       excludeDeprecated: excludeDeprecated,
+      linkMode: summary ? GraphLinkMode.none : GraphLinkMode.hierarchy,
+      includeDetails: false,
       render: (graph) => compactGraph(
         graph,
         asJson: asJson,
@@ -390,6 +420,7 @@ int _finishGraphCommand({
   required String root,
   required String workingDir,
   required _GlobalArgs globals,
+  required String? cacheDir,
   required PackageSelection selection,
   required StringSink outSink,
   required StringSink errSink,
@@ -397,53 +428,60 @@ int _finishGraphCommand({
   final targets = <String>[];
   final pkgs = <String>[];
   var options = const SearchOptions();
+  var endOfFlags = false;
 
   for (var i = 0; i < subArgs.length; i++) {
     final arg = subArgs[i];
-    final lower = arg.toLowerCase();
-    if (lower == '--help' || lower == '-h') {
-      outSink.write(_showUsage);
-      return (exitCode: 0, task: null);
-    }
-    if (lower == '--json') {
-      options = options.copyWith(asJson: true);
-      continue;
-    }
-    if (lower == '--docs') {
-      options = options.copyWith(showDocs: true);
-      continue;
-    }
-    if (lower == '--member-docs') {
-      options = options.copyWith(showMemberDocs: true);
-      continue;
-    }
-    if (lower == '--no-deprecated') {
-      options = options.copyWith(excludeDeprecated: true);
-      continue;
-    }
-    if (lower == '--edges' || lower.startsWith('--edges=')) {
-      final parsed = _consumeOptionValue(subArgs, i, '--edges');
-      final value = parsed.value != null ? int.tryParse(parsed.value!) : null;
-      if (value == null || value <= 0) {
-        errSink.writeln('error: --edges expects a positive number');
+    if (!endOfFlags) {
+      if (arg == '--') {
+        endOfFlags = true;
+        continue;
+      }
+      if (arg == '--help' || arg == '-h') {
+        outSink.write(_showUsage);
+        return (exitCode: 0, task: null);
+      }
+      if (arg == '--json') {
+        options = options.copyWith(asJson: true);
+        continue;
+      }
+      if (arg == '--docs') {
+        options = options.copyWith(showDocs: true);
+        continue;
+      }
+      if (arg == '--member-docs') {
+        options = options.copyWith(showMemberDocs: true);
+        continue;
+      }
+      if (arg == '--no-deprecated') {
+        options = options.copyWith(excludeDeprecated: true);
+        continue;
+      }
+      if (arg == '--edges' || arg.startsWith('--edges=')) {
+        final parsed = _consumeOptionValue(subArgs, i, '--edges');
+        final value = parsed.value != null ? int.tryParse(parsed.value!) : null;
+        if (value == null || value <= 0) {
+          errSink.writeln('error: --edges expects a positive number');
+          return (exitCode: 1, task: null);
+        }
+        options = options.copyWith(edgeLimit: value);
+        i = parsed.nextIndex;
+        continue;
+      }
+      if (arg.startsWith('-')) {
+        errSink.writeln('error: unknown flag "$arg" for show');
         return (exitCode: 1, task: null);
       }
-      options = options.copyWith(edgeLimit: value);
-      i = parsed.nextIndex;
-      continue;
-    }
-    if (lower.startsWith('-')) {
-      errSink.writeln('error: unknown flag "$arg" for show');
-      return (exitCode: 1, task: null);
-    }
-    if (lower.startsWith('pkg:')) {
-      final pkg = lower.substring('pkg:'.length);
-      if (pkg.isEmpty || pkg == '=') {
-        errSink.writeln('error: $arg expects a value after pkg:');
-        return (exitCode: 1, task: null);
+      final lower = arg.toLowerCase();
+      if (lower.startsWith('pkg:')) {
+        final pkg = lower.substring('pkg:'.length);
+        if (pkg.isEmpty || pkg == '=') {
+          errSink.writeln('error: $arg expects a value after pkg:');
+          return (exitCode: 1, task: null);
+        }
+        pkgs.add(pkg);
+        continue;
       }
-      pkgs.add(pkg);
-      continue;
     }
     targets.add(arg);
   }
@@ -459,6 +497,7 @@ int _finishGraphCommand({
       root: root,
       workingDir: workingDir,
       globals: globals,
+      cacheDir: cacheDir,
       selection: selection,
       render: (graph) => showReport(
         graph.symbols,
@@ -475,6 +514,7 @@ int _finishGraphCommand({
   required String root,
   required String workingDir,
   required _GlobalArgs globals,
+  required String? cacheDir,
   required PackageSelection selection,
   required StringSink outSink,
   required StringSink errSink,
@@ -499,6 +539,7 @@ int _finishGraphCommand({
       root: root,
       workingDir: workingDir,
       globals: globals,
+      cacheDir: cacheDir,
       selection: selection,
       render: (graph) => searchReport(graph.symbols, parsed),
     ),
@@ -510,6 +551,7 @@ int _finishGraphCommand({
   required String root,
   required String workingDir,
   required _GlobalArgs globals,
+  required String? cacheDir,
   required PackageSelection selection,
   required StringSink outSink,
   required StringSink errSink,
@@ -518,40 +560,47 @@ int _finishGraphCommand({
   final pkgs = <String>[];
   var maxDepth = 6;
   var asJson = false;
+  var endOfFlags = false;
 
   for (var i = 0; i < subArgs.length; i++) {
     final arg = subArgs[i];
-    if (arg == '--help' || arg == '-h') {
-      outSink.write(_treeUsage);
-      return (exitCode: 0, task: null);
-    }
-    if (arg == '--json') {
-      asJson = true;
-      continue;
-    }
-    if (arg == '--depth' || arg.startsWith('--depth=')) {
-      final parsed = _consumeOptionValue(subArgs, i, '--depth');
-      final value = parsed.value != null ? int.tryParse(parsed.value!) : null;
-      if (value == null || value <= 0) {
-        errSink.writeln('error: --depth expects a positive number');
+    if (!endOfFlags) {
+      if (arg == '--') {
+        endOfFlags = true;
+        continue;
+      }
+      if (arg == '--help' || arg == '-h') {
+        outSink.write(_treeUsage);
+        return (exitCode: 0, task: null);
+      }
+      if (arg == '--json') {
+        asJson = true;
+        continue;
+      }
+      if (arg == '--depth' || arg.startsWith('--depth=')) {
+        final parsed = _consumeOptionValue(subArgs, i, '--depth');
+        final value = parsed.value != null ? int.tryParse(parsed.value!) : null;
+        if (value == null || value <= 0) {
+          errSink.writeln('error: --depth expects a positive number');
+          return (exitCode: 1, task: null);
+        }
+        maxDepth = value;
+        i = parsed.nextIndex;
+        continue;
+      }
+      if (arg.startsWith('-')) {
+        errSink.writeln('error: unknown flag "$arg" for tree');
         return (exitCode: 1, task: null);
       }
-      maxDepth = value;
-      i = parsed.nextIndex;
-      continue;
-    }
-    if (arg.startsWith('-')) {
-      errSink.writeln('error: unknown flag "$arg" for tree');
-      return (exitCode: 1, task: null);
-    }
-    if (arg.toLowerCase().startsWith('pkg:')) {
-      final pkg = arg.substring('pkg:'.length);
-      if (pkg.isEmpty || pkg == '=') {
-        errSink.writeln('error: $arg expects a value after pkg:');
-        return (exitCode: 1, task: null);
+      if (arg.toLowerCase().startsWith('pkg:')) {
+        final pkg = arg.substring('pkg:'.length);
+        if (pkg.isEmpty || pkg == '=') {
+          errSink.writeln('error: $arg expects a value after pkg:');
+          return (exitCode: 1, task: null);
+        }
+        pkgs.add(pkg);
+        continue;
       }
-      pkgs.add(pkg);
-      continue;
     }
     if (target != null) {
       errSink.writeln('error: tree accepts a single symbol name');
@@ -572,7 +621,10 @@ int _finishGraphCommand({
       root: root,
       workingDir: workingDir,
       globals: globals,
+      cacheDir: cacheDir,
       selection: selection,
+      linkMode: GraphLinkMode.hierarchy,
+      includeDetails: false,
       render: (graph) => treeReport(
         graph.symbols,
         resolvedTarget,
@@ -586,25 +638,32 @@ int _finishGraphCommand({
 
 int _runCache({
   required List<String> subArgs,
-  required _GlobalArgs globals,
+  required String? cacheDir,
   required StringSink outSink,
   required StringSink errSink,
 }) {
   String? action;
   var asJson = false;
+  var endOfFlags = false;
 
   for (final arg in subArgs) {
-    if (arg == '--help' || arg == '-h') {
-      outSink.write(_cacheUsage);
-      return 0;
-    }
-    if (arg == '--json') {
-      asJson = true;
-      continue;
-    }
-    if (arg.startsWith('-')) {
-      errSink.writeln('error: unknown flag "$arg" for cache');
-      return 1;
+    if (!endOfFlags) {
+      if (arg == '--') {
+        endOfFlags = true;
+        continue;
+      }
+      if (arg == '--help' || arg == '-h') {
+        outSink.write(_cacheUsage);
+        return 0;
+      }
+      if (arg == '--json') {
+        asJson = true;
+        continue;
+      }
+      if (arg.startsWith('-')) {
+        errSink.writeln('error: unknown flag "$arg" for cache');
+        return 1;
+      }
     }
     if (action != null) {
       errSink.writeln('error: cache accepts a single action (path|info|clear)');
@@ -618,17 +677,32 @@ int _runCache({
     return 0;
   }
 
-  final dir = globals.cacheDir ?? defaultCacheDir();
+  final dir = cacheDir ?? defaultCacheDir();
   switch (action) {
     case 'path':
-      outSink.writeln(dir);
+      if (asJson) {
+        outSink.writeln(
+          const JsonEncoder.withIndent('  ').convert({'directory': dir}),
+        );
+      } else {
+        outSink.writeln(dir);
+      }
       return 0;
     case 'info':
       outSink.write(cacheInfoReport(inspectCache(dir), asJson: asJson));
       return 0;
     case 'clear':
       final removed = clearCache(dir);
-      outSink.writeln('Cleared $removed cache file(s) from $dir');
+      if (asJson) {
+        outSink.writeln(
+          const JsonEncoder.withIndent('  ').convert({
+            'directory': dir,
+            'removed': removed,
+          }),
+        );
+      } else {
+        outSink.writeln('Cleared $removed cache file(s) from $dir');
+      }
       return 0;
     default:
       errSink
@@ -652,6 +726,15 @@ int _runSetup({
 
   for (var i = 0; i < subArgs.length; i++) {
     final arg = subArgs[i];
+    if (arg == '--') {
+      if (i + 1 < subArgs.length) {
+        errSink.writeln(
+          'error: unexpected argument "${subArgs[i + 1]}" for setup',
+        );
+        return 1;
+      }
+      break;
+    }
     if (arg == '--help' || arg == '-h') {
       outSink.write(_setupUsage);
       return 0;
@@ -819,6 +902,10 @@ _GlobalArgs _extractGlobals(List<String> args) {
 
   for (var i = 0; i < args.length; i++) {
     final arg = args[i];
+    if (arg == '--') {
+      rest.addAll(args.sublist(i));
+      break;
+    }
     if (arg == '--root' || arg.startsWith('--root=')) {
       final parsed = _consumeOptionValue(args, i, '--root');
       if (parsed.value == null) {

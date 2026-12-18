@@ -79,6 +79,9 @@ String compactGraph(
     result,
     excludeDeprecated: excludeDeprecated,
   );
+  final symbolIndex = excludeDeprecated
+      ? SymbolIndex.fromGraph(result.symbols)
+      : null;
   final missingSet = result.missingPackages.toSet();
 
   for (final package in result.packages) {
@@ -89,7 +92,12 @@ String compactGraph(
         ..writeln();
       continue;
     }
-    final pkgData = _buildPackageMapData(package, indexed);
+    final pkgData = _buildPackageMapData(
+      package,
+      indexed,
+      excludeDeprecated: excludeDeprecated,
+      symbolIndex: symbolIndex,
+    );
     if (pkgData.nodes.isEmpty && pkgData.reexportedByOwner.isEmpty) {
       buffer
         ..writeln('## package:$package')
@@ -132,6 +140,9 @@ String _compactJson(GraphResult result, {required bool excludeDeprecated}) {
     result,
     excludeDeprecated: excludeDeprecated,
   );
+  final symbolIndex = excludeDeprecated
+      ? SymbolIndex.fromGraph(result.symbols)
+      : null;
   final missingSet = result.missingPackages.toSet();
   final packagesJson = <String, Object?>{};
 
@@ -140,7 +151,12 @@ String _compactJson(GraphResult result, {required bool excludeDeprecated}) {
       packagesJson[package] = {'status': 'missing'};
       continue;
     }
-    final pkgData = _buildPackageMapData(package, indexed);
+    final pkgData = _buildPackageMapData(
+      package,
+      indexed,
+      excludeDeprecated: excludeDeprecated,
+      symbolIndex: symbolIndex,
+    );
     if (pkgData.nodes.isEmpty && pkgData.reexportedByOwner.isEmpty) {
       packagesJson[package] = {'status': 'empty'};
       continue;
@@ -178,7 +194,7 @@ String _compactSummaryMarkdown(
     )
     ..writeln(
       'Drill down with `dlens map --packages=<pkg>`, `dlens show "<Symbol>"`, '
-      'or `dlens search "<Keyword>" [pkg:<pkg>].',
+      'or `dlens search "<Keyword>" [pkg:<pkg>]`.',
     )
     ..writeln();
 
@@ -388,8 +404,10 @@ _buildPackageMapData(
     Map<String, List<ApiSymbol>> reexportedByPkg,
     Map<String, Set<String>> barrelsByPkg,
   })
-  indexed,
-) {
+  indexed, {
+  bool excludeDeprecated = false,
+  SymbolIndex? symbolIndex,
+}) {
   final nodes = List<ApiSymbol>.from(indexed.ownByPkg[package] ?? const [])
     ..sort((a, b) => a.name.compareTo(b.name));
   final reexported = indexed.reexportedByPkg[package] ?? const [];
@@ -400,10 +418,28 @@ _buildPackageMapData(
   final hierarchy = <String, List<String>>{};
   for (final node in nodes) {
     if (node.subtypes.isNotEmpty) {
-      final list = hierarchy.putIfAbsent(node.name, () => []);
+      final filtered = <String>[];
       for (final sub in node.subtypes) {
-        if (!list.contains(sub)) {
-          list.add(sub);
+        if (excludeDeprecated && symbolIndex != null) {
+          final targets = symbolIndex.resolveEdgeTargets(
+            fromPackage: package,
+            edgeRef: sub,
+          );
+          if (targets.isNotEmpty &&
+              targets.every((target) => target.deprecated != null)) {
+            continue;
+          }
+        }
+        if (!filtered.contains(sub)) {
+          filtered.add(sub);
+        }
+      }
+      if (filtered.isNotEmpty) {
+        final list = hierarchy.putIfAbsent(node.name, () => []);
+        for (final sub in filtered) {
+          if (!list.contains(sub)) {
+            list.add(sub);
+          }
         }
       }
     }
@@ -478,10 +514,10 @@ String searchReport(
   final opts = parsed.options;
   if (parsed.flagError != null) {
     return 'error: ${parsed.flagError}\n'
-        'usage: dlens search <terms> [pkg:<p>] [kind:<k>] [member:<m>] '
-        '[barrel:<b>] [extends:<t>] [uses:<t>] [usedby:<t>] [--limit N] '
-        '[--edges N] [--docs] [--member-docs] [--no-deprecated] '
-        '[--deprecated-only] [--json]\n';
+        'usage: dlens search [global options] <terms...> [pkg:<p>] '
+        '[kind:<k>] [member:<m>] [barrel:<b>] [extends:<t>] [uses:<t>] '
+        '[usedby:<t>] [--limit N] [--edges N] [--docs] [--member-docs] '
+        '[--no-deprecated] [--deprecated-only] [--json]\n';
   }
   final matched = matchQuery(graph, parsed);
   final full = matched.length <= opts.cardLimit
@@ -511,7 +547,20 @@ String searchReport(
     })}\n';
   }
   if (matched.isEmpty) {
-    final hints = suggestions(graph.values, parsed.terms);
+    final candidates = graph.values.where((node) {
+      if (opts.excludeDeprecated && node.deprecated != null) {
+        return false;
+      }
+      if (opts.deprecatedOnly && node.deprecated == null) {
+        return false;
+      }
+      if (parsed.pkgs.isNotEmpty &&
+          !parsed.pkgs.any((p) => SymbolIndex.matchesPackage(node, p))) {
+        return false;
+      }
+      return true;
+    });
+    final hints = suggestions(candidates, parsed.terms);
     final hint = hints.isEmpty ? '' : ' Did you mean: ${hints.join(', ')}?';
     return 'No symbols matched "${parsed.raw}".$hint\n';
   }
@@ -604,15 +653,24 @@ String treeReport(
   int maxDepth = 6,
   bool asJson = false,
 }) {
+  final index = SymbolIndex.fromGraph(graph);
   final hierarchy = buildHierarchy(
     graph,
     target,
     pkgs: pkgs,
     maxDepth: maxDepth,
+    index: index,
   );
   if (hierarchy == null) {
     final bare = target.contains('.') ? target.split('.').last : target;
-    final hints = suggestions(graph.values, [bare.toLowerCase()]);
+    final pkgFilters = pkgs.map((p) => p.toLowerCase()).toList(growable: false);
+    final candidates = pkgFilters.isEmpty
+        ? graph.values
+        : graph.values.where(
+            (node) =>
+                pkgFilters.any((f) => SymbolIndex.matchesPackage(node, f)),
+          );
+    final hints = suggestions(candidates, [bare.toLowerCase()]);
     final hint = hints.isEmpty ? '' : ' Did you mean: ${hints.join(', ')}?';
     if (asJson) {
       return '${const JsonEncoder.withIndent('  ').convert({
@@ -639,7 +697,6 @@ String treeReport(
     })}\n';
   }
 
-  final index = SymbolIndex.fromGraph(graph);
   final buffer = StringBuffer();
   for (final root in hierarchy.roots) {
     final key = index.keyFor(root);

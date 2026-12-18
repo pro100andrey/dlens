@@ -7,6 +7,8 @@ import 'dart:math' as math;
 import 'index.dart';
 import 'model.dart';
 
+final _whitespaceSplitPattern = RegExp(r'\s+');
+
 /// Display and filtering options for `dlens search` and `dlens show`.
 final class SearchOptions {
   /// Creates a [SearchOptions] bundle.
@@ -126,7 +128,7 @@ final class ParsedQuery {
 
   /// Non-empty lowercased query terms.
   List<String> get terms =>
-      query.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
+      query.split(_whitespaceSplitPattern).where((t) => t.isNotEmpty).toList();
 
   /// Whether no terms, structured filters, or `--deprecated-only` were given.
   bool get isEmpty =>
@@ -187,6 +189,7 @@ ParsedQuery parseSearchArgs(List<String> rawArgs) {
   final usedByTypes = <String>[];
   var options = const SearchOptions();
   String? flagError;
+  var endOfFlags = false;
 
   for (var i = 0; i < rawArgs.length; i++) {
     final arg = rawArgs[i];
@@ -194,99 +197,109 @@ ParsedQuery parseSearchArgs(List<String> rawArgs) {
       continue;
     }
     final lower = arg.toLowerCase();
-    if (lower == '--help' || lower == '-h') {
-      options = options.copyWith(help: true);
-      continue;
-    }
-    if (lower == '--docs') {
-      options = options.copyWith(showDocs: true);
-      continue;
-    }
-    if (lower == '--member-docs') {
-      options = options.copyWith(showMemberDocs: true);
-      continue;
-    }
-    if (lower == '--json') {
-      options = options.copyWith(asJson: true);
-      continue;
-    }
-    if (lower == '--no-deprecated') {
-      options = options.copyWith(excludeDeprecated: true);
-      continue;
-    }
-    if (lower == '--deprecated-only') {
-      options = options.copyWith(deprecatedOnly: true);
-      continue;
-    }
-    if (lower == '--limit' ||
-        lower == '--edges' ||
-        lower.startsWith('--limit=') ||
-        lower.startsWith('--edges=')) {
-      final eq = arg.indexOf('=');
-      final flag = eq > 0 ? lower.substring(0, eq) : lower;
-      final rawVal = eq > 0
-          ? arg.substring(eq + 1)
-          : (i + 1 < rawArgs.length ? rawArgs[i + 1] : null);
-      final value = rawVal != null ? int.tryParse(rawVal) : null;
-      if (value == null || value <= 0) {
-        flagError ??= '$flag expects a positive number';
-        if (eq < 0 && rawVal != null && !rawVal.startsWith('-')) {
+    if (!endOfFlags) {
+      if (arg == '--') {
+        endOfFlags = true;
+        continue;
+      }
+      if (lower == '--help' || lower == '-h') {
+        options = options.copyWith(help: true);
+        continue;
+      }
+      if (lower == '--docs') {
+        options = options.copyWith(showDocs: true);
+        continue;
+      }
+      if (lower == '--member-docs') {
+        options = options.copyWith(showMemberDocs: true);
+        continue;
+      }
+      if (lower == '--json') {
+        options = options.copyWith(asJson: true);
+        continue;
+      }
+      if (lower == '--no-deprecated') {
+        options = options.copyWith(excludeDeprecated: true);
+        continue;
+      }
+      if (lower == '--deprecated-only') {
+        options = options.copyWith(deprecatedOnly: true);
+        continue;
+      }
+      if (lower == '--limit' ||
+          lower == '--edges' ||
+          lower.startsWith('--limit=') ||
+          lower.startsWith('--edges=')) {
+        final eq = arg.indexOf('=');
+        final flag = eq > 0 ? lower.substring(0, eq) : lower;
+        final rawVal = eq > 0
+            ? arg.substring(eq + 1)
+            : (i + 1 < rawArgs.length ? rawArgs[i + 1] : null);
+        final value = rawVal != null ? int.tryParse(rawVal) : null;
+        if (value == null || value <= 0) {
+          flagError ??= '$flag expects a positive number';
+          if (eq < 0 && rawVal != null && !rawVal.startsWith('-')) {
+            i++;
+          }
+          continue;
+        }
+        options = flag == '--limit'
+            ? options.copyWith(cardLimit: value, limitGiven: true)
+            : options.copyWith(edgeLimit: value);
+        if (eq < 0) {
           i++;
         }
         continue;
       }
-      options = flag == '--limit'
-          ? options.copyWith(cardLimit: value, limitGiven: true)
-          : options.copyWith(edgeLimit: value);
-      if (eq < 0) {
-        i++;
+      if (lower.startsWith('-')) {
+        flagError ??= 'unknown flag "$arg"';
+        continue;
       }
-      continue;
-    }
-    if (lower.startsWith('-')) {
-      flagError ??= 'unknown flag "$arg"';
-      continue;
-    }
-    if (_consumeFilter(arg, lower, 'pkg:', pkgs, (e) => flagError ??= e) ||
-        _consumeFilter(arg, lower, 'kind:', kinds, (e) => flagError ??= e) ||
-        _consumeFilter(
-          arg,
-          lower,
-          'member:',
-          members,
-          (e) => flagError ??= e,
-        ) ||
-        _consumeFilter(
-          arg,
-          lower,
-          'barrel:',
-          barrels,
-          (e) => flagError ??= e,
-        ) ||
-        _consumeFilter(
-          arg,
-          lower,
-          'extends:',
-          extendsTypes,
-          (e) => flagError ??= e,
-        ) ||
-        _consumeFilter(
-          arg,
-          lower,
-          'uses:',
-          usesTypes,
-          (e) => flagError ??= e,
-        ) ||
-        _consumeFilter(
-          arg,
-          lower,
-          'usedby:',
-          usedByTypes,
-          (e) => flagError ??= e,
-        )) {
-      continue;
+      if (_consumeFilter(arg, lower, 'pkg:', pkgs, (e) => flagError ??= e) ||
+          _consumeFilter(arg, lower, 'kind:', kinds, (e) => flagError ??= e) ||
+          _consumeFilter(
+            arg,
+            lower,
+            'member:',
+            members,
+            (e) => flagError ??= e,
+          ) ||
+          _consumeFilter(
+            arg,
+            lower,
+            'barrel:',
+            barrels,
+            (e) => flagError ??= e,
+          ) ||
+          _consumeFilter(
+            arg,
+            lower,
+            'extends:',
+            extendsTypes,
+            (e) => flagError ??= e,
+          ) ||
+          _consumeFilter(
+            arg,
+            lower,
+            'uses:',
+            usesTypes,
+            (e) => flagError ??= e,
+          ) ||
+          _consumeFilter(
+            arg,
+            lower,
+            'usedby:',
+            usedByTypes,
+            (e) => flagError ??= e,
+          )) {
+        continue;
+      }
     }
     terms.add(lower);
+  }
+
+  if (options.excludeDeprecated && options.deprecatedOnly) {
+    flagError ??= 'cannot combine --no-deprecated and --deprecated-only';
   }
 
   return ParsedQuery(
@@ -327,7 +340,7 @@ bool _consumeFilter(
 List<ApiSymbol> searchGraph(Map<String, ApiSymbol> graph, String rawQuery) {
   final args = rawQuery
       .trim()
-      .split(RegExp(r'\s+'))
+      .split(_whitespaceSplitPattern)
       .where((s) => s.isNotEmpty)
       .toList(growable: false);
   return matchQuery(graph, parseSearchArgs(args));
@@ -335,10 +348,16 @@ List<ApiSymbol> searchGraph(Map<String, ApiSymbol> graph, String rawQuery) {
 
 /// Filters and ranks [graph] against [parsed].
 List<ApiSymbol> matchQuery(Map<String, ApiSymbol> graph, ParsedQuery parsed) {
+  if (parsed.flagError != null) {
+    return const [];
+  }
   final index = SymbolIndex.fromGraph(graph);
   final terms = parsed.terms;
   final descendantSets = <String, Set<ApiSymbol>>{
     for (final base in parsed.extendsTypes) base: _descendantsOf(index, base),
+  };
+  final usesResolved = <String, List<ApiSymbol>>{
+    for (final target in parsed.usesTypes) target: index.matchSpec(target),
   };
   final usedByResolved = <String, List<ApiSymbol>>{
     for (final user in parsed.usedByTypes) user: index.matchSpec(user),
@@ -356,25 +375,19 @@ List<ApiSymbol> matchQuery(Map<String, ApiSymbol> graph, ParsedQuery parsed) {
       return false;
     }
     if (parsed.kinds.isNotEmpty &&
-        !parsed.kinds.any((k) => node.kind.toLowerCase().contains(k))) {
+        !parsed.kinds.any((k) => _containsIgnoreCase(node.kind, k))) {
       return false;
     }
     if (parsed.barrels.isNotEmpty) {
-      final lowerEntries = node.entries
-          .map((e) => e.toLowerCase())
-          .toList(growable: false);
       for (final b in parsed.barrels) {
-        if (!lowerEntries.any((entry) => entry.contains(b))) {
+        if (!node.entries.any((entry) => _containsIgnoreCase(entry, b))) {
           return false;
         }
       }
     }
     if (parsed.members.isNotEmpty) {
-      final lowerMembers = node.members
-          .map((m) => m.toLowerCase())
-          .toList(growable: false);
       for (final m in parsed.members) {
-        if (!lowerMembers.any((line) => line.contains(m))) {
+        if (!node.members.any((line) => _containsIgnoreCase(line, m))) {
           return false;
         }
       }
@@ -385,18 +398,31 @@ List<ApiSymbol> matchQuery(Map<String, ApiSymbol> graph, ParsedQuery parsed) {
       }
     }
     for (final target in parsed.usesTypes) {
-      if (target.contains('.')) {
+      final matchedTargets = usesResolved[target]!;
+      if (matchedTargets.isNotEmpty) {
+        final hit = matchedTargets.any((t) {
+          final expected = t.package == node.package
+              ? t.name
+              : '${t.package}.${t.name}';
+          return node.uses.contains(expected);
+        });
+        if (!hit) {
+          return false;
+        }
+      } else if (target.contains('.')) {
         final matched = node.uses.any((u) {
           final qual = u.contains('.') ? u : '${node.package}.$u';
-          return qual.toLowerCase() == target;
+          return _equalsIgnoreCase(qual, target);
         });
         if (!matched) {
           return false;
         }
       } else {
-        final inUses = node.uses.any((u) => u.toLowerCase() == target);
-        final inRefs = node.references.any((r) => r.toLowerCase() == target);
-        final inSupers = node.supertypes.any((s) => s.toLowerCase() == target);
+        final inUses = node.uses.any((u) => _equalsIgnoreCase(u, target));
+        final inRefs = node.references.any((r) => _equalsIgnoreCase(r, target));
+        final inSupers = node.supertypes.any(
+          (s) => _equalsIgnoreCase(s, target),
+        );
         if (!inUses && !inRefs && !inSupers) {
           return false;
         }
@@ -415,8 +441,9 @@ List<ApiSymbol> matchQuery(Map<String, ApiSymbol> graph, ParsedQuery parsed) {
           return false;
         }
       } else {
+        final suffix = '.$user';
         final hit = node.usedBy.any(
-          (u) => u.toLowerCase() == user || u.toLowerCase().endsWith('.$user'),
+          (u) => _equalsIgnoreCase(u, user) || _endsWithIgnoreCase(u, suffix),
         );
         if (!hit) {
           return false;
@@ -448,29 +475,29 @@ List<ApiSymbol> matchQuery(Map<String, ApiSymbol> graph, ParsedQuery parsed) {
     if (!keptByFilters(node)) {
       continue;
     }
-    if (terms.length == 1 && node.name.toLowerCase() == terms.first) {
+    if (terms.length == 1 && _equalsIgnoreCase(node.name, terms.first)) {
       exact.add(node);
       continue;
     }
-    final name = node.name.toLowerCase();
-    final entry = node.entries.join(' ').toLowerCase();
-    final docLower = parsed.options.showDocs ? node.doc?.toLowerCase() : null;
+    final rawDoc = (parsed.options.showDocs || parsed.options.showMemberDocs)
+        ? node.doc
+        : null;
     var score = 0;
     var allTerms = true;
     for (final term in terms) {
-      final inName = name.contains(term);
-      final inEntry = entry.contains(term);
+      final inName = _containsIgnoreCase(node.name, term);
+      final inEntry = node.entries.any((e) => _containsIgnoreCase(e, term));
       final inBody = _bodyContains(node, term);
-      final inDoc = docLower != null && docLower.contains(term);
+      final inDoc = rawDoc != null && _containsIgnoreCase(rawDoc, term);
       if (!inName && !inEntry && !inBody && !inDoc) {
         allTerms = false;
         break;
       }
-      if (name == term) {
+      if (_equalsIgnoreCase(node.name, term)) {
         score += 16;
-      } else if (name.startsWith(term)) {
+      } else if (_startsWithIgnoreCase(node.name, term)) {
         score += 10;
-      } else if (_matchesIdentifierBoundary(node.name, term)) {
+      } else if (inName && _matchesIdentifierBoundary(node.name, term)) {
         score += 7;
       } else if (inName) {
         score += 4;
@@ -539,8 +566,21 @@ ShowResult resolveShowTargets(
     }
     if (hits.isEmpty) {
       final bare = target.contains('.') ? target.split('.').last : target;
+      final pkgFilters = pkgs
+          .map((p) => p.toLowerCase())
+          .toList(growable: false);
+      final candidates = graph.values.where((node) {
+        if (excludeDeprecated && node.deprecated != null) {
+          return false;
+        }
+        if (pkgFilters.isNotEmpty &&
+            !pkgFilters.any((f) => SymbolIndex.matchesPackage(node, f))) {
+          return false;
+        }
+        return true;
+      });
       missing.add(
-        ShowMissing(target, suggestions(graph.values, [bare.toLowerCase()])),
+        ShowMissing(target, suggestions(candidates, [bare.toLowerCase()])),
       );
       continue;
     }
@@ -591,21 +631,21 @@ List<String> suggestions(
 }
 
 bool _bodyContains(ApiSymbol node, String lowerTerm) {
-  if (node.header.toLowerCase().contains(lowerTerm)) {
+  if (_containsIgnoreCase(node.header, lowerTerm)) {
     return true;
   }
   for (final member in node.members) {
-    if (member.toLowerCase().contains(lowerTerm)) {
+    if (_containsIgnoreCase(member, lowerTerm)) {
       return true;
     }
   }
   for (final sup in node.supertypes) {
-    if (sup.toLowerCase().contains(lowerTerm)) {
+    if (_containsIgnoreCase(sup, lowerTerm)) {
       return true;
     }
   }
   for (final sub in node.subtypes) {
-    if (sub.toLowerCase().contains(lowerTerm)) {
+    if (_containsIgnoreCase(sub, lowerTerm)) {
       return true;
     }
   }
@@ -613,27 +653,132 @@ bool _bodyContains(ApiSymbol node, String lowerTerm) {
 }
 
 bool _matchesIdentifierBoundary(String originalName, String lowerTerm) {
-  final lower = originalName.toLowerCase();
-  var start = 0;
-  while (true) {
-    final idx = lower.indexOf(lowerTerm, start);
-    if (idx < 0) {
+  final nLen = lowerTerm.length;
+  if (nLen == 0) {
+    return true;
+  }
+  if (_isNonAscii(lowerTerm) || _isNonAscii(originalName)) {
+    for (var start = 0; start < originalName.length; start++) {
+      if (!_isBoundaryAtUnicode(originalName, start)) {
+        continue;
+      }
+      if (originalName.substring(start).toLowerCase().startsWith(lowerTerm)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  final maxStart = originalName.length - nLen;
+  for (var start = 0; start <= maxStart; start++) {
+    if (!_asciiRegionEquals(originalName, start, lowerTerm)) {
+      continue;
+    }
+    if (_isBoundaryAt(originalName, start)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool _isBoundaryAt(String originalName, int idx) {
+  if (idx == 0) {
+    return true;
+  }
+  final prev = originalName.codeUnitAt(idx - 1);
+  final curr = originalName.codeUnitAt(idx);
+  // Underscore boundary or camelCase transition (lowercase/digit -> upper).
+  final isUnderscore = prev == 95;
+  final isCamel =
+      curr >= 65 && curr <= 90 && !(prev >= 65 && prev <= 90) && prev != 95;
+  return isUnderscore || isCamel;
+}
+
+bool _isBoundaryAtUnicode(String originalName, int idx) {
+  if (idx == 0) {
+    return true;
+  }
+  final prevChar = originalName[idx - 1];
+  if (prevChar == '_') {
+    return true;
+  }
+  final currChar = originalName[idx];
+  final currUpper = currChar.toLowerCase() != currChar;
+  final prevUpper = prevChar.toLowerCase() != prevChar;
+  return currUpper && !prevUpper;
+}
+
+bool _isNonAscii(String text) {
+  for (var i = 0; i < text.length; i++) {
+    if (text.codeUnitAt(i) >= 128) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool _asciiRegionEquals(String haystack, int offset, String lowerNeedle) {
+  for (var j = 0; j < lowerNeedle.length; j++) {
+    final hc = haystack.codeUnitAt(offset + j);
+    final lc = (hc >= 65 && hc <= 90) ? hc + 32 : hc;
+    if (lc != lowerNeedle.codeUnitAt(j)) {
       return false;
     }
-    if (idx == 0) {
-      return true;
-    }
-    final prev = originalName.codeUnitAt(idx - 1);
-    final curr = originalName.codeUnitAt(idx);
-    // Underscore boundary or camelCase transition (lowercase/digit -> upper).
-    final isUnderscore = prev == 95;
-    final isCamel =
-        curr >= 65 && curr <= 90 && !(prev >= 65 && prev <= 90) && prev != 95;
-    if (isUnderscore || isCamel) {
-      return true;
-    }
-    start = idx + 1;
   }
+  return true;
+}
+
+bool _containsIgnoreCase(String haystack, String lowerNeedle) {
+  if (lowerNeedle.isEmpty) {
+    return true;
+  }
+  if (_isNonAscii(lowerNeedle) || _isNonAscii(haystack)) {
+    return haystack.toLowerCase().contains(lowerNeedle);
+  }
+  final nLen = lowerNeedle.length;
+  if (haystack.length < nLen) {
+    return false;
+  }
+  final maxStart = haystack.length - nLen;
+  for (var start = 0; start <= maxStart; start++) {
+    if (_asciiRegionEquals(haystack, start, lowerNeedle)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool _equalsIgnoreCase(String a, String lowerB) {
+  if (_isNonAscii(lowerB) || _isNonAscii(a)) {
+    return a.toLowerCase() == lowerB;
+  }
+  if (a.length != lowerB.length) {
+    return false;
+  }
+  return _asciiRegionEquals(a, 0, lowerB);
+}
+
+bool _startsWithIgnoreCase(String haystack, String lowerPrefix) {
+  if (_isNonAscii(lowerPrefix) || _isNonAscii(haystack)) {
+    return haystack.toLowerCase().startsWith(lowerPrefix);
+  }
+  if (haystack.length < lowerPrefix.length) {
+    return false;
+  }
+  return _asciiRegionEquals(haystack, 0, lowerPrefix);
+}
+
+bool _endsWithIgnoreCase(String haystack, String lowerSuffix) {
+  if (_isNonAscii(lowerSuffix) || _isNonAscii(haystack)) {
+    return haystack.toLowerCase().endsWith(lowerSuffix);
+  }
+  if (haystack.length < lowerSuffix.length) {
+    return false;
+  }
+  return _asciiRegionEquals(
+    haystack,
+    haystack.length - lowerSuffix.length,
+    lowerSuffix,
+  );
 }
 
 Set<ApiSymbol> _descendantsOf(SymbolIndex index, String baseLower) {

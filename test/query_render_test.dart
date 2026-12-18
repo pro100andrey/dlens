@@ -580,5 +580,338 @@ enum Phase {
         }
       },
     );
+
+    test(
+      'slices large >64KiB files for --member-docs and falls back when shifted',
+      () {
+        final padding = StringBuffer();
+        for (var i = 0; i < 650; i++) {
+          padding.writeln('''
+/// Padding class $i for size threshold testing.
+class _Pad$i {
+  int get item => $i;
+  String text() => 'a{b}c';
+}
+''');
+        }
+        final largeSource =
+            '''
+/// {@template remote_macro}
+/// Expanded from an external template in the same >64KiB file.
+/// {@endtemplate}
+const int templateHolder = 1;
+
+$padding
+/// Target widget extracted via single-declaration slice.
+class SlicedTarget {
+  /// Constructs with [text].
+  const SlicedTarget(this.text);
+
+  /// Handles raw strings, escapes, nested comments, and `\${braces}`.
+  final String text;
+
+  /// {@macro remote_macro}
+  String render({String raw = r'raw } { "ok"'}) {
+    /* outer /* inner } comment */ still comment */
+    final nested = 'escaped \\' } \${1 + 2} end';
+    return '\$raw\$nested';
+  }
+}
+''';
+        expect(largeSource.length, greaterThan(64 * 1024));
+        const fakePath = '/tmp/large_synthetic.dart';
+        final parsed = parseSourceSymbols(
+          largeSource,
+          package: 'big',
+          entry: 'package:big/big.dart',
+          path: fakePath,
+        );
+        final graph = {
+          for (final s in parsed) '${s.package}.${s.name}': s,
+        };
+        linkEdges(graph);
+
+        final docs = extractMemberDocs(
+          [graph['big.SlicedTarget']!],
+          sourceOverrides: {fakePath: largeSource},
+        );
+        final targetDocs = docs[graph['big.SlicedTarget']!]!;
+        expect(
+          targetDocs.bySignature['const SlicedTarget(this.text);'],
+          'Constructs with [text].',
+        );
+        expect(
+          targetDocs.bySignature['final String text;'],
+          r'Handles raw strings, escapes, nested comments, and `${braces}`.',
+        );
+        expect(
+          targetDocs
+              .bySignature['String render({String raw = r\'raw } { "ok"\'});'],
+          'Expanded from an external template in the same >64KiB file.',
+        );
+
+        // Shifted source (line mismatch) safely falls back to full-file parse.
+        final shiftedSource = '\n\n\n$largeSource';
+        final shiftedDocs = extractMemberDocs(
+          [graph['big.SlicedTarget']!],
+          sourceOverrides: {fakePath: shiftedSource},
+        );
+        expect(
+          shiftedDocs[graph['big.SlicedTarget']!]!
+              .bySignature['const SlicedTarget(this.text);'],
+          'Constructs with [text].',
+        );
+
+        // ASCII & Unicode case-insensitive search work without allocations.
+        final uniGraph = {
+          'u.ПриветКласс': sym(
+            'ПриветКласс',
+            package: 'u',
+            members: const ['void executeTask();'],
+          ),
+        };
+        expect(
+          searchGraph(uniGraph, 'executetask').map((s) => s.name),
+          ['ПриветКласс'],
+        );
+        expect(
+          searchGraph(uniGraph, 'приветкласс').map((s) => s.name),
+          ['ПриветКласс'],
+        );
+      },
+    );
+
+    test(
+      'member_docs handles >64KiB primary constructors, extension types, '
+      'mixins, extensions, and multiline annotations without truncation',
+      () {
+        final padding = StringBuffer();
+        for (var i = 0; i < 1600; i++) {
+          padding.writeln('''
+class _PadM$i {
+  String s = """
+(
+""";
+}
+''');
+        }
+        final large =
+            '''
+$padding
+@Deprecated(
+  'See replacement :-)',
+)
+class Config({required String host}) {
+  /// Connects to the configured host.
+  void connect() {}
+}
+
+extension type UserId({required int raw}) implements int {
+  /// Whether the ID is positive.
+  bool get isValid => raw > 0;
+}
+
+mixin Loggable {
+  /// Writes a structured log line.
+  void log(String message) {}
+}
+
+extension PointExt on ({double x, double y}) {
+  /// Euclidean norm.
+  double get norm => 0;
+}
+''';
+        expect(large.length, greaterThan(64 * 1024));
+        const fakePath = '/tmp/large_kinds.dart';
+        final parsed = parseSourceSymbols(
+          large,
+          package: 'k',
+          entry: 'package:k/k.dart',
+          path: fakePath,
+        );
+        final byName = {for (final s in parsed) s.name: s};
+        final docs = extractMemberDocs(
+          [
+            byName['Config']!,
+            byName['UserId']!,
+            byName['Loggable']!,
+            byName['PointExt']!,
+          ],
+          sourceOverrides: {fakePath: large},
+        );
+        expect(
+          docs[byName['Config']!]!.bySignature['void connect();'],
+          'Connects to the configured host.',
+        );
+        expect(
+          docs[byName['UserId']!]!.bySignature['bool get isValid;'],
+          'Whether the ID is positive.',
+        );
+        expect(
+          docs[byName['Loggable']!]!.bySignature['void log(String message);'],
+          'Writes a structured log line.',
+        );
+        expect(
+          docs[byName['PointExt']!]!.bySignature['double get norm;'],
+          'Euclidean norm.',
+        );
+      },
+    );
+
+    test(
+      'query/render covers --member-docs search, uses: umbrella & bare, '
+      'flag errors, Unicode boundary safety, filtered suggestions, '
+      'no-deprecated hierarchy, summary backticks, tree JSON, and cache text',
+      () {
+        final innerShared = sym(
+          'Shared',
+          package: 'inner',
+          entries: const [
+            'package:inner/inner.dart',
+            'package:umbrella/umbrella.dart',
+          ],
+        );
+        final consumer = ApiSymbol(
+          name: 'Consumer',
+          kind: 'class',
+          package: 'app',
+          entries: const ['package:app/app.dart'],
+          path: '/tmp/app.dart',
+          line: 1,
+          header: 'class Consumer',
+          members: const [],
+          supertypes: const [],
+          references: const ['Shared', 'Future'],
+          importedPackages: const ['umbrella'],
+          doc: 'Orchestrates canvas rendering pipelines.',
+        );
+        final base = sym('ActiveBase', package: 'app');
+        final deprecatedChild = sym(
+          'OldChild',
+          package: 'app',
+          supertypes: const ['ActiveBase'],
+          deprecated: 'Removed soon',
+        );
+        final unicodeNode = sym('İü', package: 'u');
+        final cyrBoundary = sym('ПриветКласс', package: 'u');
+        final cyrSub = sym('абвклассг', package: 'u');
+        final underscoreNode = sym('my_widget', package: 'u');
+        final flatNode = sym('mywidgetizer', package: 'u');
+        final graph = {
+          'inner.Shared': innerShared,
+          'app.Consumer': consumer,
+          'app.ActiveBase': base,
+          'app.OldChild': deprecatedChild,
+          'u.İü': unicodeNode,
+          'u.ПриветКласс': cyrBoundary,
+          'u.абвклассг': cyrSub,
+          'u.my_widget': underscoreNode,
+          'u.mywidgetizer': flatNode,
+        };
+        linkEdges(graph);
+
+        // --member-docs implies doc search just like --docs.
+        expect(
+          searchGraph(graph, 'canvas --member-docs').map((s) => s.name),
+          ['Consumer'],
+        );
+        // Qualified uses: matches re-exporting umbrella package; bare uses:
+        // matches unindexed SDK type Future.
+        expect(
+          searchGraph(graph, 'uses:umbrella.Shared').map((s) => s.name),
+          ['Consumer'],
+        );
+        expect(
+          searchGraph(graph, 'uses:Future').map((s) => s.name),
+          ['Consumer'],
+        );
+        // Invalid filter returns empty rather than full graph.
+        expect(searchGraph(graph, 'pkg:'), isEmpty);
+        expect(
+          parseSearchArgs(
+            const ['--no-deprecated', '--deprecated-only'],
+          ).flagError,
+          contains('cannot combine'),
+        );
+        // Unicode İ (.toLowerCase() case folding) does not throw RangeError,
+        // matches in multi-term contains search, and Cyrillic camelCase +
+        // underscore boundary rank above substring.
+        expect(searchGraph(graph, 'ü').map((s) => s.name), ['İü']);
+        expect(searchGraph(graph, 'İ ü').map((s) => s.name), ['İü']);
+        expect(
+          searchGraph(graph, 'класс').map((s) => s.name).first,
+          'ПриветКласс',
+        );
+        expect(
+          searchGraph(graph, 'widget').map((s) => s.name).first,
+          'my_widget',
+        );
+
+        // Filtered suggestions do not suggest an excluded deprecated symbol.
+        final showExcluded = showReport(
+          graph,
+          const ['OldChild'],
+          options: const SearchOptions(excludeDeprecated: true),
+        );
+        expect(showExcluded, isNot(contains('Did you mean: OldChild')));
+
+        // compactGraph(..., excludeDeprecated: true) omits deprecated subtypes
+        // from hierarchy; summary output closes all inline backticks cleanly.
+        final result = GraphResult(
+          symbols: graph,
+          packages: const ['app', 'inner'],
+          missingPackages: const [],
+        );
+        final mapNoDep = compactGraph(result, excludeDeprecated: true);
+        expect(mapNoDep, isNot(contains('OldChild')));
+        final summaryMd = compactGraph(result, summary: true);
+        expect(
+          summaryMd,
+          contains('`dlens search "<Keyword>" [pkg:<pkg>]`.'),
+        );
+
+        // treeReport JSON (found + missing) and cycle guard.
+        final treeFound =
+            jsonDecode(treeReport(graph, 'ActiveBase', asJson: true))!
+                as Map<String, Object?>;
+        expect(treeFound['target'], 'ActiveBase');
+        expect((treeFound['roots']! as List<Object?>).length, 1);
+
+        final treeMiss =
+            jsonDecode(treeReport(graph, 'ActiveBas', asJson: true))!
+                as Map<String, Object?>;
+        expect(treeMiss['roots'], isEmpty);
+        expect(treeMiss['suggestions'], contains('ActiveBase'));
+        final treeScopedMiss =
+            jsonDecode(
+                  treeReport(
+                    graph,
+                    'ActiveBas',
+                    pkgs: const ['=inner'],
+                    asJson: true,
+                  ),
+                )!
+                as Map<String, Object?>;
+        expect(treeScopedMiss['suggestions'], isEmpty);
+
+        final cycA = sym('CycA', package: 'c', supertypes: const ['CycB']);
+        final cycB = sym('CycB', package: 'c', supertypes: const ['CycA']);
+        final cycGraph = {'c.CycA': cycA, 'c.CycB': cycB};
+        linkEdges(cycGraph);
+        expect(treeReport(cycGraph, 'CycA'), contains('(cycle)'));
+
+        // Plain-text cacheInfoReport.
+        final infoText = cacheInfoReport(
+          const CacheInfo(
+            directory: '/tmp/c',
+            version: 1,
+            fileCount: 2,
+            totalBytes: 2048,
+          ),
+        );
+        expect(infoText, contains('cache directory: /tmp/c'));
+        expect(infoText, contains('cached packages: 2'));
+      },
+    );
   });
 }

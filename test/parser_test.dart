@@ -304,5 +304,107 @@ class SingleLongSentence {}
       expect(singleDoc, endsWith('...'));
       expect(singleDoc, isNot(endsWith(' ...')));
     });
+
+    test(
+      'handles prefixed dart:* imports, conditional imports, top-level macros, '
+      '{@nodoc}, @docImport, @Deprecated.*, @internal/@visibleForTesting, '
+      'emoji truncation, and private primary constructors',
+      () {
+        final emojiTail = List<String>.filled(85, '🚀').join();
+        final symbols = parseSourceSymbols('''
+/// {@template lib_tpl}
+/// Shared summary from library directive.
+/// {@endtemplate}
+library;
+
+import 'dart:ui' as ui;
+import 'stub.dart' if (dart.library.io) 'package:io_pkg/io_pkg.dart';
+
+/// {@macro lib_tpl}
+class MacroTarget {}
+
+/// {@nodoc}
+/// Secret internal note that must stay hidden.
+class HiddenDoc {}
+
+/// @docImport 'dart:async';
+///
+/// Visible summary after docImport.
+class WithDocImport {}
+
+/// $emojiTail
+class EmojiDoc {}
+
+@Deprecated.implement('Do not implement outside package')
+class ActiveImplementable {}
+
+@internal
+class InternalApi {
+  @visibleForTesting
+  void resetForTests() {}
+}
+
+class CustomTag {
+  const CustomTag.internal();
+  const CustomTag.visibleForTesting();
+  const CustomTag.deprecated();
+}
+
+@CustomTag.internal()
+@CustomTag.visibleForTesting()
+@CustomTag.deprecated()
+class CustomAnnotated {}
+
+class Image {}
+
+class Avatar {
+  ui.Image? raw;
+}
+
+class Secret {}
+class PublicField {}
+
+class Singleton._(Secret secretArg, final PublicField field) {}
+''');
+        final byName = {for (final s in symbols) s.name: s};
+        expect(
+          byName['MacroTarget']!.doc,
+          'Shared summary from library directive.',
+        );
+        expect(byName['HiddenDoc']!.doc, isNull);
+        expect(
+          byName['WithDocImport']!.doc,
+          'Visible summary after docImport.',
+        );
+        expect(byName['ActiveImplementable']!.deprecated, isNull);
+        expect(byName['InternalApi']!.header, startsWith('@internal '));
+        expect(
+          byName['InternalApi']!.members,
+          contains('@visibleForTesting void resetForTests();'),
+        );
+        expect(byName['CustomAnnotated']!.deprecated, isNull);
+        expect(byName['CustomAnnotated']!.header, 'class CustomAnnotated');
+        // Emoji truncation must never leave a dangling UTF-16 high surrogate.
+        final emojiDoc = byName['EmojiDoc']!.doc!;
+        expect(emojiDoc, endsWith('...'));
+        final prefix = emojiDoc.substring(0, emojiDoc.length - 3);
+        expect(
+          prefix.codeUnitAt(prefix.length - 1) & 0xFC00,
+          isNot(0xD800),
+        );
+
+        // Conditional import package recorded; dart:ui prefix suppresses false
+        // link to local Image.
+        expect(byName['Avatar']!.importedPackages, contains('io_pkg'));
+        final graph = {for (final s in symbols) 'fixture.${s.name}': s};
+        linkEdges(graph);
+        expect(graph['fixture.Avatar']!.uses, isEmpty);
+
+        // Private primary constructor does not leak Secret into references,
+        // while keeping public declaring field PublicField.
+        expect(byName['Singleton']!.references, isNot(contains('Secret')));
+        expect(byName['Singleton']!.references, contains('PublicField'));
+      },
+    );
   });
 }

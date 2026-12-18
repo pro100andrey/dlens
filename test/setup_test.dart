@@ -287,5 +287,55 @@ old instructions
         tmp.deleteSync(recursive: true);
       }
     });
+
+    test('README.md managed block stays in sync, fenced markers are ignored, '
+        'and --remove --dry-run reports empty deletion', () {
+      expect(
+        File('README.md').readAsStringSync(),
+        contains(renderSetupBlock()),
+      );
+
+      // Markers inside a Markdown fenced code block must not collide with
+      // real top-level markers.
+      final docWithExample =
+          '''
+# Guide
+
+```markdown
+${renderSetupBlock()}
+```
+''';
+      final appended = applySetupSection(docWithExample);
+      expect(appended.action, SetupAction.added);
+      expect(applySetupSection(appended.content).action, SetupAction.unchanged);
+      final removed = applySetupSection(appended.content, remove: true);
+      expect(removed.action, SetupAction.removed);
+      expect(removed.content, docWithExample);
+
+      // --remove --dry-run accurately marks deletedEmpty when only the dlens
+      // block is present.
+      final tmp = Directory.systemTemp.createTempSync('dlens_setup_dry_');
+      try {
+        final out = StringBuffer();
+        final err = StringBuffer();
+        expect(runCli(['setup', '--root', tmp.path], out: out, err: err), 0);
+        out.clear();
+        expect(
+          runCli(
+            ['setup', '--root', tmp.path, '--remove', '--dry-run'],
+            out: out,
+            err: err,
+          ),
+          0,
+        );
+        expect(
+          out.toString(),
+          contains('[dry-run] removed AGENTS.md (empty after removing dlens'),
+        );
+        expect(File('${tmp.path}/AGENTS.md').existsSync(), isTrue);
+      } finally {
+        tmp.deleteSync(recursive: true);
+      }
+    });
   });
 }

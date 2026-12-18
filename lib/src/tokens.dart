@@ -6,6 +6,9 @@ import 'package:analyzer/dart/ast/ast.dart';
 import 'package:analyzer/dart/ast/token.dart';
 import 'package:analyzer/dart/ast/visitor.dart';
 
+final _newlineIndentPattern = RegExp(r'[\r\n]+\s*');
+final _whitespacePattern = RegExp(r'\s+');
+
 /// First token of [node]'s declaration code, skipping doc comments and
 /// metadata annotations.
 Token firstCodeToken(AstNode node) {
@@ -29,9 +32,11 @@ String sliceTokens(String source, Token startToken, int endOffset) {
         if (prevEnd != -1 && prevEnd < token.offset) {
           out.write(' ');
         }
-        var text = source.substring(token.offset, end);
+        var text = token.end <= endOffset
+            ? token.lexeme
+            : source.substring(token.offset, end);
         if (text.contains('\n') || text.contains('\r')) {
-          text = text.replaceAll(RegExp(r'[\r\n]+\s*'), ' ');
+          text = text.replaceAll(_newlineIndentPattern, ' ');
         }
         out.write(text);
         prevEnd = end;
@@ -63,10 +68,78 @@ final _templateInlinePattern = RegExp(
   r'\{@(?:template|endtemplate)[^}]*\}',
 );
 final _macroPattern = RegExp(r'^\{@macro\s+([^\s}]+)\}$');
+final _macroAnyPattern = RegExp(r'\{@macro\s+([^\s}]+)\}');
+
+/// Whether [text] contains any `{@macro <id>}` documentation directive.
+bool hasMacroDirective(String text) => _macroAnyPattern.hasMatch(text);
+
+/// Collects same-file `{@template <id>} ... {@endtemplate}` blocks referenced
+/// by `{@macro <id>}` directives in [snippet] directly from [source] without
+/// parsing the entire file AST.
+Map<String, String> findDocTemplatesInSource(String source, String snippet) {
+  final ids = <String>{
+    for (final match in _macroAnyPattern.allMatches(snippet)) match.group(1)!,
+  };
+  if (ids.isEmpty) {
+    return const {};
+  }
+  final templates = <String, String>{};
+  const endTag = '{@endtemplate}';
+  for (final id in ids) {
+    final openPattern = RegExp(r'\{@template\s+' + RegExp.escape(id) + r'\}');
+    for (final match in openPattern.allMatches(source)) {
+      final idx = match.start;
+      final lineStart = source.lastIndexOf('\n', idx) + 1;
+      final openLineEnd = source.indexOf('\n', idx);
+      final openLine = source
+          .substring(lineStart, openLineEnd < 0 ? source.length : openLineEnd)
+          .trim();
+      final isLineDoc = openLine.startsWith('///');
+      final isBlockDoc = openLine.startsWith('*') || openLine.startsWith('/**');
+      if (!isLineDoc && !isBlockDoc) {
+        continue;
+      }
+      final endMarker = source.indexOf(endTag, match.end);
+      if (endMarker < 0) {
+        break;
+      }
+      final blockEnd = source.indexOf('\n', endMarker);
+      final rawBlock = source.substring(
+        lineStart,
+        blockEnd < 0 ? source.length : blockEnd,
+      );
+      final cleaned = <String>[];
+      for (final rawLine in rawBlock.split('\n')) {
+        var line = rawLine.trim();
+        if (line.startsWith('///')) {
+          line = line.substring(3).trim();
+        } else if (line.startsWith('/**')) {
+          line = line.substring(3).trim();
+          if (line.endsWith('*/')) {
+            line = line.substring(0, line.length - 2).trim();
+          }
+        } else if (isBlockDoc) {
+          if (line.endsWith('*/')) {
+            line = line.substring(0, line.length - 2).trim();
+          }
+          if (line.startsWith('*')) {
+            line = line.substring(1).trim();
+          }
+        }
+        cleaned.add(line);
+      }
+      _extractTemplatesFromLines(cleaned, templates);
+      if (templates.containsKey(id)) {
+        break;
+      }
+    }
+  }
+  return templates;
+}
 
 /// Collects same-file `{@template <id>} ... {@endtemplate}` blocks from
-/// top-level declarations and their members so `{@macro <id>}` references can
-/// be expanded during doc extraction.
+/// library directives, top-level declarations, and their members so
+/// `{@macro <id>}` references can be expanded during doc extraction.
 Map<String, String> collectDocTemplates(CompilationUnit unit) {
   final templates = <String, String>{};
 
@@ -78,6 +151,7 @@ Map<String, String> collectDocTemplates(CompilationUnit unit) {
     _extractTemplatesFromLines(_commentLines(comment), templates);
   }
 
+  unit.directives.forEach(collectFromNode);
   for (final declaration in unit.declarations) {
     collectFromNode(declaration);
     if (declaration is ClassDeclaration) {
@@ -233,6 +307,12 @@ String? _extractSummaryFromLines(
       }
       continue;
     }
+    if (line == '@nodoc' ||
+        line.startsWith('@nodoc ') ||
+        line == '{@nodoc}' ||
+        line.startsWith('{@nodoc} ')) {
+      return null;
+    }
     if (allowMacroExpansion && paragraph.isEmpty) {
       final macroMatch = _macroPattern.firstMatch(line);
       if (macroMatch != null) {
@@ -269,7 +349,10 @@ String? _extractSummaryFromLines(
   if (paragraph.isEmpty) {
     return null;
   }
-  final summary = paragraph.join(' ').replaceAll(RegExp(r'\s+'), ' ').trim();
+  final summary = paragraph
+      .join(' ')
+      .replaceAll(_whitespacePattern, ' ')
+      .trim();
   return _compactDocParagraph(summary, maxLength);
 }
 
@@ -284,11 +367,22 @@ bool _isStandaloneDirective(String line) {
     '{@category ',
     '{@subCategory ',
     '{@canonicalFor ',
-    '{@nodoc}',
+    '{@example ',
+    '@docImport ',
     '{@inject-html}',
     '{@end-inject-html}',
   ];
   return prefixes.any(line.startsWith);
+}
+
+String _safePrefix(String text, int maxCodeUnits) {
+  var cut = maxCodeUnits.clamp(0, text.length);
+  if (cut > 0 &&
+      cut < text.length &&
+      (text.codeUnitAt(cut - 1) & 0xFC00) == 0xD800) {
+    cut--;
+  }
+  return text.substring(0, cut);
 }
 
 String _compactDocParagraph(String summary, int maxLength) {
@@ -300,12 +394,12 @@ String _compactDocParagraph(String summary, int maxLength) {
     return firstSentence;
   }
   if (maxLength <= 3) {
-    return summary.substring(0, maxLength);
+    return _safePrefix(summary, maxLength);
   }
   final limit = maxLength - 3;
   final spaceIdx = summary.lastIndexOf(' ', limit);
   final cut = spaceIdx >= maxLength ~/ 2 ? spaceIdx : limit;
-  return '${summary.substring(0, cut).trimRight()}...';
+  return '${_safePrefix(summary, cut).trimRight()}...';
 }
 
 String? _firstSentence(String text) {
@@ -376,15 +470,22 @@ bool _endsWithAbbrev(String text, int dotIndex, List<String> abbrevs) {
 
 /// Extracts `@deprecated` or `@Deprecated('...')` metadata from [node]
 /// (including prefixed `@core.deprecated` / `@core.Deprecated(...)`),
-/// returning `null` if the node is not deprecated.
+/// ignoring capability-only constructors such as `@Deprecated.implement(...)`,
+/// returning `null` if the node is not fully deprecated.
 String? extractDeprecated(AnnotatedNode node) {
   for (final annotation in node.metadata) {
     final id = annotation.name;
     final name = id is PrefixedIdentifier ? id.identifier.name : id.name;
-    if (name == 'deprecated') {
+    if (name == 'deprecated' &&
+        annotation.constructorName == null &&
+        annotation.arguments == null) {
       return '';
     }
     if (name == 'Deprecated') {
+      final ctor = annotation.constructorName?.name;
+      if (ctor != null && ctor != 'new') {
+        continue;
+      }
       final args = annotation.arguments?.arguments;
       if (args == null || args.isEmpty) {
         return '';
@@ -393,14 +494,45 @@ String? extractDeprecated(AnnotatedNode node) {
       final text = firstArg is StringLiteral && firstArg.stringValue != null
           ? firstArg.stringValue!
           : _unquoteFallback(firstArg.toSource().trim());
-      final collapsed = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+      final collapsed = text.replaceAll(_whitespacePattern, ' ').trim();
       if (collapsed.length <= 120) {
         return collapsed;
       }
-      return '${collapsed.substring(0, 117)}...';
+      return '${_safePrefix(collapsed, 117)}...';
     }
   }
   return null;
+}
+
+/// Extracts `@internal` and `@visibleForTesting` metadata prefixes from [node]
+/// (including prefixed `@meta.internal` / `@meta.visibleForTesting`), returning
+/// a trailing-space prefix or `''` when neither annotation is present.
+String extractRestrictionTags(AnnotatedNode node) {
+  var hasInternal = false;
+  var hasVisibleForTesting = false;
+  for (final annotation in node.metadata) {
+    if (annotation.constructorName != null || annotation.arguments != null) {
+      continue;
+    }
+    final id = annotation.name;
+    final name = id is PrefixedIdentifier ? id.identifier.name : id.name;
+    if (name == 'internal') {
+      hasInternal = true;
+    } else if (name == 'visibleForTesting') {
+      hasVisibleForTesting = true;
+    }
+  }
+  if (!hasInternal && !hasVisibleForTesting) {
+    return '';
+  }
+  return '${hasInternal ? '@internal ' : ''}'
+      '${hasVisibleForTesting ? '@visibleForTesting ' : ''}';
+}
+
+String _memberTagPrefix(AnnotatedNode node) {
+  final depTag = extractDeprecated(node) != null ? '@deprecated ' : '';
+  final restrictTag = extractRestrictionTags(node);
+  return '$depTag$restrictTag';
 }
 
 /// Formats a variable declaration, replacing overly long initializers
@@ -429,7 +561,7 @@ String formatEnumConstant(
   EnumConstantDeclaration constant, {
   int maxArgLength = 40,
 }) {
-  final tag = extractDeprecated(constant) != null ? '@deprecated ' : '';
+  final tag = _memberTagPrefix(constant);
   final name = constant.name.lexeme;
   final args = constant.arguments;
   if (args == null) {
@@ -486,7 +618,7 @@ List<MemberEntry> memberEntries(
         firstCodeToken(member),
         member.parameters.end,
       );
-      final tag = extractDeprecated(member) != null ? '@deprecated ' : '';
+      final tag = _memberTagPrefix(member);
       out.add(MemberEntry('$tag$signature;', doc: docFor(member)));
     } else if (member is MethodDeclaration) {
       if (member.name.lexeme.startsWith('_')) {
@@ -497,7 +629,7 @@ List<MemberEntry> memberEntries(
         firstCodeToken(member),
         member.body.offset,
       );
-      final tag = extractDeprecated(member) != null ? '@deprecated ' : '';
+      final tag = _memberTagPrefix(member);
       out.add(MemberEntry('$tag$signature;', doc: docFor(member)));
     } else if (member is FieldDeclaration) {
       final variables = member.fields.variables
@@ -514,7 +646,7 @@ List<MemberEntry> memberEntries(
       final formatted = variables
           .map((variable) => formatVariable(source, variable))
           .join(', ');
-      final tag = extractDeprecated(member) != null ? '@deprecated ' : '';
+      final tag = _memberTagPrefix(member);
       out.add(MemberEntry('$tag$prefix $formatted;', doc: docFor(member)));
     }
   }
@@ -636,6 +768,39 @@ final class SignatureTypes extends RecursiveAstVisitor<void> {
       _typeParamScopes.last.add(tp.name.lexeme);
     }
     super.visitTypeParameterList(node);
+  }
+
+  @override
+  void visitPrimaryConstructorDeclaration(PrimaryConstructorDeclaration node) {
+    node.typeParameters?.accept(this);
+    final isPrivateCtor =
+        node.constructorName?.name.lexeme.startsWith('_') ?? false;
+    final parent = node.parent;
+    if (parent is ExtensionTypeDeclaration) {
+      if (!isPrivateCtor) {
+        node.formalParameters.accept(this);
+      } else {
+        for (final param in node.formalParameters.parameters) {
+          final paramName = param.name?.lexeme;
+          if (paramName != null && !paramName.startsWith('_')) {
+            param.accept(this);
+          }
+        }
+      }
+      return;
+    }
+    if (parent is EnumDeclaration || isPrivateCtor) {
+      for (final param in node.formalParameters.parameters) {
+        final paramName = param.name?.lexeme;
+        if (param.constFinalOrVarKeyword != null &&
+            paramName != null &&
+            !paramName.startsWith('_')) {
+          param.accept(this);
+        }
+      }
+      return;
+    }
+    node.formalParameters.accept(this);
   }
 
   @override

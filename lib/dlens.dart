@@ -1,4 +1,5 @@
-/// Fast CLI public-API graph and contract navigator for Dart packages.
+/// Fast syntax-only CLI public-API graph and contract navigator for Dart and
+/// Flutter packages.
 library;
 
 export 'src/cache.dart'
@@ -16,6 +17,7 @@ export 'src/cache.dart'
 export 'src/cli.dart' show dlensVersion, runCli, runCliAsync;
 export 'src/graph.dart'
     show
+        GraphLinkMode,
         GraphResult,
         HierarchyResult,
         buildGraph,

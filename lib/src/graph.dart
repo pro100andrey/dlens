@@ -5,7 +5,9 @@ library;
 import 'dart:collection';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math' as math;
 
+import 'package:analyzer/dart/analysis/features.dart';
 import 'package:analyzer/dart/analysis/utilities.dart';
 import 'package:analyzer/dart/ast/ast.dart';
 import 'package:analyzer/dart/ast/token.dart';
@@ -17,6 +19,20 @@ import 'packages.dart';
 import 'paths.dart';
 import 'surface.dart';
 import 'tokens.dart';
+
+final _latestFeatureSet = FeatureSet.latestLanguageVersion();
+
+/// Controls which cross-symbol edge lists are populated while building a graph.
+enum GraphLinkMode {
+  /// Skip all cross-symbol edge linking (fastest; good for `map --summary`).
+  none,
+
+  /// Link only `supertypes -> subtypes` (sufficient for `map` and `tree`).
+  hierarchy,
+
+  /// Link `subtypes`, `uses`, and `usedBy` (needed for `show` and `search`).
+  full,
+}
 
 /// Built public API graph plus package accounting, cache stats, and timing.
 final class GraphResult {
@@ -76,6 +92,8 @@ GraphResult? buildGraph(
   PackageSelection selection = const PackageSelection(),
   bool useCache = true,
   String? cacheDir,
+  GraphLinkMode linkMode = GraphLinkMode.full,
+  bool includeDetails = true,
 }) {
   final sw = Stopwatch()..start();
   final resolved = readPackageConfig(root);
@@ -84,6 +102,9 @@ GraphResult? buildGraph(
   }
   final requested = selectPackages(root, resolved, selection);
   final effectiveCacheDir = cacheDir ?? defaultCacheDir();
+  final effectiveIncludeDetails =
+      includeDetails || linkMode == GraphLinkMode.full;
+  final ownerMatcher = PathOwnerMatcher(resolved);
   final unitCache = <String, ParsedFile>{};
 
   final missing = <String>[];
@@ -98,10 +119,15 @@ GraphResult? buildGraph(
       continue;
     }
     if (useCache) {
-      final cached = readPackageCache(effectiveCacheDir, pkg, resolved);
+      final cached = readPackageCache(
+        effectiveCacheDir,
+        pkg,
+        resolved,
+        includeDetails: effectiveIncludeDetails,
+      );
       if (cached != null) {
         hits++;
-        perPackageRaw[pkgName] = _wrapCached(pkgName, cached, resolved);
+        perPackageRaw[pkgName] = _wrapCached(pkgName, cached, ownerMatcher);
         continue;
       }
     }
@@ -112,6 +138,7 @@ GraphResult? buildGraph(
       unitCache: unitCache,
       useCache: useCache,
       cacheDir: effectiveCacheDir,
+      includeDetails: effectiveIncludeDetails,
     );
   }
 
@@ -121,6 +148,7 @@ GraphResult? buildGraph(
     perPackageRaw: perPackageRaw,
     hits: hits,
     misses: misses,
+    linkMode: linkMode,
     stopwatch: sw,
   );
 }
@@ -134,6 +162,8 @@ Future<GraphResult?> buildGraphAsync(
   bool useCache = true,
   String? cacheDir,
   int? concurrency,
+  GraphLinkMode linkMode = GraphLinkMode.full,
+  bool includeDetails = true,
 }) async {
   final sw = Stopwatch()..start();
   final resolved = readPackageConfig(root);
@@ -142,6 +172,9 @@ Future<GraphResult?> buildGraphAsync(
   }
   final requested = selectPackages(root, resolved, selection);
   final effectiveCacheDir = cacheDir ?? defaultCacheDir();
+  final effectiveIncludeDetails =
+      includeDetails || linkMode == GraphLinkMode.full;
+  final ownerMatcher = PathOwnerMatcher(resolved);
 
   final missing = <String>[];
   final perPackageRaw = <String, List<_RawExtracted>>{};
@@ -155,10 +188,15 @@ Future<GraphResult?> buildGraphAsync(
       continue;
     }
     if (useCache) {
-      final cached = readPackageCache(effectiveCacheDir, pkg, resolved);
+      final cached = readPackageCache(
+        effectiveCacheDir,
+        pkg,
+        resolved,
+        includeDetails: effectiveIncludeDetails,
+      );
       if (cached != null) {
         hits++;
-        perPackageRaw[pkgName] = _wrapCached(pkgName, cached, resolved);
+        perPackageRaw[pkgName] = _wrapCached(pkgName, cached, ownerMatcher);
         continue;
       }
     }
@@ -174,32 +212,58 @@ Future<GraphResult?> buildGraphAsync(
       unitCache: <String, ParsedFile>{},
       useCache: useCache,
       cacheDir: effectiveCacheDir,
+      includeDetails: effectiveIncludeDetails,
     );
   } else if (misses > 1) {
-    final workers = (concurrency ?? Platform.numberOfProcessors).clamp(
+    final workers = math.max(
       1,
-      misses,
+      math.min(concurrency ?? Platform.numberOfProcessors, math.min(misses, 8)),
     );
-    final batches = List<List<ResolvedPackage>>.generate(
-      workers,
-      (_) => <ResolvedPackage>[],
-    );
-    for (var i = 0; i < misses; i++) {
-      batches[i % workers].add(missPackages[i]);
-    }
-    final batchResults = await Future.wait([
-      for (final batch in batches)
-        Isolate.run(
-          () => _parseAndCacheBatch(
-            batch: batch,
-            resolved: resolved,
-            useCache: useCache,
-            cacheDir: effectiveCacheDir,
-          ),
+    if (workers == 1) {
+      perPackageRaw.addAll(
+        _parseAndCacheBatch(
+          batch: missPackages,
+          resolved: resolved,
+          useCache: useCache,
+          cacheDir: effectiveCacheDir,
+          includeDetails: effectiveIncludeDetails,
         ),
-    ]);
-    for (final batchMap in batchResults) {
-      perPackageRaw.addAll(batchMap);
+      );
+    } else {
+      final weighted = [
+        for (final pkg in missPackages)
+          (pkg: pkg, weight: _estimatePackageWeight(pkg)),
+      ]..sort((a, b) => b.weight.compareTo(a.weight));
+      final batches = List<List<ResolvedPackage>>.generate(
+        workers,
+        (_) => <ResolvedPackage>[],
+      );
+      final batchWeights = List<int>.filled(workers, 0);
+      for (final item in weighted) {
+        var lightest = 0;
+        for (var w = 1; w < workers; w++) {
+          if (batchWeights[w] < batchWeights[lightest]) {
+            lightest = w;
+          }
+        }
+        batches[lightest].add(item.pkg);
+        batchWeights[lightest] += item.weight;
+      }
+      final batchResults = await Future.wait([
+        for (final batch in batches)
+          Isolate.run(
+            () => _parseAndCacheBatch(
+              batch: batch,
+              resolved: resolved,
+              useCache: useCache,
+              cacheDir: effectiveCacheDir,
+              includeDetails: effectiveIncludeDetails,
+            ),
+          ),
+      ]);
+      for (final batchMap in batchResults) {
+        perPackageRaw.addAll(batchMap);
+      }
     }
   }
 
@@ -209,31 +273,57 @@ Future<GraphResult?> buildGraphAsync(
     perPackageRaw: perPackageRaw,
     hits: hits,
     misses: misses,
+    linkMode: linkMode,
     stopwatch: sw,
   );
+}
+
+int _estimatePackageWeight(ResolvedPackage pkg) {
+  var weight = 1;
+  try {
+    final libDir = Directory(pkg.libPath);
+    if (libDir.existsSync()) {
+      weight += libDir.listSync(followLinks: false).length;
+    }
+    final srcDir = Directory(
+      '${stripTrailingSep(pkg.libPath)}${Platform.pathSeparator}src',
+    );
+    if (srcDir.existsSync()) {
+      weight += srcDir.listSync(followLinks: false).length * 2;
+    }
+  } on FileSystemException {
+    return weight;
+  }
+  return weight;
 }
 
 List<_RawExtracted> _wrapCached(
   String pkgName,
   CachedPackage cached,
-  Map<String, ResolvedPackage> resolved,
-) => [
-  for (final sym in cached.symbols)
-    _RawExtracted(
-      symbol: sym,
-      ownerPackage: ownerPackageOfPath(
-        sym.path,
-        resolved,
-        fallback: pkgName,
+  PathOwnerMatcher ownerMatcher,
+) {
+  if (cached.reexportedPackages.isEmpty &&
+      !ownerMatcher.hasNestedPackages(pkgName)) {
+    return [
+      for (final sym in cached.symbols)
+        _RawExtracted(symbol: sym, ownerPackage: pkgName),
+    ];
+  }
+  return [
+    for (final sym in cached.symbols)
+      _RawExtracted(
+        symbol: sym,
+        ownerPackage: ownerMatcher.ownerOf(sym.path, fallback: pkgName),
       ),
-    ),
-];
+  ];
+}
 
 Map<String, List<_RawExtracted>> _parseAndCacheBatch({
   required List<ResolvedPackage> batch,
   required Map<String, ResolvedPackage> resolved,
   required bool useCache,
   required String cacheDir,
+  required bool includeDetails,
 }) {
   final unitCache = <String, ParsedFile>{};
   return {
@@ -244,6 +334,7 @@ Map<String, List<_RawExtracted>> _parseAndCacheBatch({
         unitCache: unitCache,
         useCache: useCache,
         cacheDir: cacheDir,
+        includeDetails: includeDetails,
       ),
   };
 }
@@ -254,24 +345,56 @@ List<_RawExtracted> _parseAndCachePackage({
   required Map<String, ParsedFile> unitCache,
   required bool useCache,
   required String cacheDir,
+  required bool includeDetails,
 }) {
+  final preStamp = useCache ? packageStamp(pkg) : null;
   final surface = tracePackageSurface(pkg, resolved, unitCache);
   final extracted = _extractPackageSymbols(pkg, surface, unitCache);
   if (useCache) {
-    final reexportedStamps = <String, String>{
-      for (final other in surface.reexportedPackages)
-        if (resolved[other] case final ResolvedPackage target)
-          other: packageStamp(target),
-    };
-    writePackageCache(
-      cacheDir,
-      pkg,
-      reexportedStamps,
-      [for (final item in extracted) item.symbol],
-    );
+    final postStamp = packageStamp(pkg);
+    if (postStamp == preStamp) {
+      final reexportedStamps = <String, String>{
+        for (final other in surface.reexportedPackages)
+          if (resolved[other] case final ResolvedPackage target)
+            other: packageStamp(target),
+      };
+      writePackageCache(
+        cacheDir,
+        pkg,
+        reexportedStamps,
+        [for (final item in extracted) item.symbol],
+        stamp: postStamp,
+      );
+    }
   }
-  return extracted;
+  if (includeDetails) {
+    return extracted;
+  }
+  return [
+    for (final item in extracted)
+      _RawExtracted(
+        symbol: _stripSymbolDetails(item.symbol),
+        ownerPackage: item.ownerPackage,
+      ),
+  ];
 }
+
+ApiSymbol _stripSymbolDetails(ApiSymbol symbol) => ApiSymbol(
+  name: symbol.name,
+  kind: symbol.kind,
+  package: symbol.package,
+  entries: symbol.entries,
+  path: symbol.path,
+  line: symbol.line,
+  header: '',
+  members: const [],
+  supertypes: symbol.supertypes,
+  references: const [],
+  importedPackages: symbol.importedPackages,
+  prefixedTargets: symbol.prefixedTargets,
+  conditions: symbol.conditions,
+  deprecated: symbol.deprecated,
+);
 
 GraphResult _finalizeGraph({
   required List<String> requested,
@@ -279,6 +402,7 @@ GraphResult _finalizeGraph({
   required Map<String, List<_RawExtracted>> perPackageRaw,
   required int hits,
   required int misses,
+  required GraphLinkMode linkMode,
   required Stopwatch stopwatch,
 }) {
   final selectedSet = requested.toSet();
@@ -322,6 +446,7 @@ GraphResult _finalizeGraph({
       if (existingKey != null && nodes[existingKey] != null) {
         nodes[existingKey] = nodes[existingKey]!.withEntries(
           item.symbol.entries,
+          extraConditions: item.symbol.conditions,
         );
       } else {
         final key = _insert(nodes, pkgName, item.symbol);
@@ -330,7 +455,7 @@ GraphResult _finalizeGraph({
     }
   }
 
-  linkEdges(nodes);
+  linkEdges(nodes, mode: linkMode);
   stopwatch.stop();
   return GraphResult(
     symbols: nodes,
@@ -353,6 +478,7 @@ List<ApiSymbol> parseSourceSymbols(
   final unit = parseString(
     content: source,
     path: path,
+    featureSet: _latestFeatureSet,
     throwIfDiagnostics: false,
   ).unit;
   final out = <ApiSymbol>[];
@@ -370,17 +496,24 @@ List<ApiSymbol> parseSourceSymbols(
 }
 
 /// Links [ApiSymbol.subtypes], [ApiSymbol.uses], and [ApiSymbol.usedBy] edges
-/// across [nodes] in O(N + E) using [SymbolIndex].
-void linkEdges(Map<String, ApiSymbol> nodes) {
-  final subtypesMap = Map<ApiSymbol, Set<String>>.identity();
-  final usesMap = Map<ApiSymbol, Set<String>>.identity();
-  final usedByMap = Map<ApiSymbol, Set<String>>.identity();
-
+/// across [nodes] in O(N + E) using [SymbolIndex], controlled by [mode].
+void linkEdges(
+  Map<String, ApiSymbol> nodes, {
+  GraphLinkMode mode = GraphLinkMode.full,
+}) {
   for (final node in nodes.values) {
     node.subtypes.clear();
     node.uses.clear();
     node.usedBy.clear();
   }
+  if (mode == GraphLinkMode.none) {
+    return;
+  }
+
+  final subtypesMap = Map<ApiSymbol, Set<String>>.identity();
+  final linkUses = mode == GraphLinkMode.full;
+  final usesMap = linkUses ? Map<ApiSymbol, Set<String>>.identity() : null;
+  final usedByMap = linkUses ? Map<ApiSymbol, Set<String>>.identity() : null;
 
   final index = SymbolIndex.fromGraph(nodes);
 
@@ -397,6 +530,9 @@ void linkEdges(Map<String, ApiSymbol> nodes) {
         subtypesMap.putIfAbsent(target, () => <String>{}).add(end);
       }
     }
+    if (!linkUses) {
+      continue;
+    }
     for (final reference in node.references) {
       if (reference == node.name) {
         continue;
@@ -412,8 +548,8 @@ void linkEdges(Map<String, ApiSymbol> nodes) {
         final sourceLabel = target.package == node.package
             ? node.name
             : '${node.package}.${node.name}';
-        usesMap.putIfAbsent(node, () => <String>{}).add(targetLabel);
-        usedByMap.putIfAbsent(target, () => <String>{}).add(sourceLabel);
+        usesMap!.putIfAbsent(node, () => <String>{}).add(targetLabel);
+        usedByMap!.putIfAbsent(target, () => <String>{}).add(sourceLabel);
       }
     }
   }
@@ -421,11 +557,13 @@ void linkEdges(Map<String, ApiSymbol> nodes) {
   for (final entry in subtypesMap.entries) {
     entry.key.subtypes.addAll(entry.value.toList(growable: false)..sort());
   }
-  for (final entry in usesMap.entries) {
-    entry.key.uses.addAll(entry.value.toList(growable: false)..sort());
-  }
-  for (final entry in usedByMap.entries) {
-    entry.key.usedBy.addAll(entry.value.toList(growable: false)..sort());
+  if (usesMap != null && usedByMap != null) {
+    for (final entry in usesMap.entries) {
+      entry.key.uses.addAll(entry.value.toList(growable: false)..sort());
+    }
+    for (final entry in usedByMap.entries) {
+      entry.key.usedBy.addAll(entry.value.toList(growable: false)..sort());
+    }
   }
 }
 
@@ -438,9 +576,10 @@ HierarchyResult? buildHierarchy(
   String symbolName, {
   List<String> pkgs = const [],
   int maxDepth = 6,
+  SymbolIndex? index,
 }) {
-  final index = SymbolIndex.fromGraph(graph);
-  final matches = index.matchSpec(symbolName, pkgs: pkgs);
+  final resolvedIndex = index ?? SymbolIndex.fromGraph(graph);
+  final matches = resolvedIndex.matchSpec(symbolName, pkgs: pkgs);
   if (matches.isEmpty) {
     return null;
   }
@@ -449,7 +588,7 @@ HierarchyResult? buildHierarchy(
   final descendants = <String, List<String>>{};
 
   void bfsUp(ApiSymbol root) {
-    final rootKey = index.keyFor(root);
+    final rootKey = resolvedIndex.keyFor(root);
     final seenDepth = <String, int>{rootKey: 0};
     final queue = Queue<(ApiSymbol, int)>()..add((root, 0));
 
@@ -458,10 +597,13 @@ HierarchyResult? buildHierarchy(
       if (depth >= maxDepth) {
         continue;
       }
-      final key = index.keyFor(current);
+      final key = resolvedIndex.keyFor(current);
       final list = <String>[];
       for (final sup in current.supertypes) {
-        final targets = index.resolveTargets(node: current, targetName: sup);
+        final targets = resolvedIndex.resolveTargets(
+          node: current,
+          targetName: sup,
+        );
         if (targets.isEmpty) {
           if (!list.contains(sup)) {
             list.add(sup);
@@ -475,7 +617,7 @@ HierarchyResult? buildHierarchy(
           if (!list.contains(label)) {
             list.add(label);
           }
-          final nextKey = index.keyFor(resolved);
+          final nextKey = resolvedIndex.keyFor(resolved);
           final prevDepth = seenDepth[nextKey];
           if (prevDepth == null || depth + 1 < prevDepth) {
             seenDepth[nextKey] = depth + 1;
@@ -490,7 +632,7 @@ HierarchyResult? buildHierarchy(
   }
 
   void bfsDown(ApiSymbol root) {
-    final rootKey = index.keyFor(root);
+    final rootKey = resolvedIndex.keyFor(root);
     final seenDepth = <String, int>{rootKey: 0};
     final queue = Queue<(ApiSymbol, int)>()..add((root, 0));
 
@@ -499,15 +641,15 @@ HierarchyResult? buildHierarchy(
       if (depth >= maxDepth || current.subtypes.isEmpty) {
         continue;
       }
-      final key = index.keyFor(current);
+      final key = resolvedIndex.keyFor(current);
       descendants[key] = List<String>.from(current.subtypes);
       for (final subRef in current.subtypes) {
-        final targets = index.resolveEdgeTargets(
+        final targets = resolvedIndex.resolveEdgeTargets(
           fromPackage: current.package,
           edgeRef: subRef,
         );
         for (final resolved in targets) {
-          final nextKey = index.keyFor(resolved);
+          final nextKey = resolvedIndex.keyFor(resolved);
           final prevDepth = seenDepth[nextKey];
           if (prevDepth == null || depth + 1 < prevDepth) {
             seenDepth[nextKey] = depth + 1;
@@ -561,6 +703,7 @@ List<_RawExtracted> _extractPackageSymbols(
       final unit = parseString(
         content: source,
         path: filePath,
+        featureSet: _latestFeatureSet,
         throwIfDiagnostics: false,
       ).unit;
       final parsed = ParsedFile(unit: unit, source: source);
@@ -596,11 +739,12 @@ List<_RawExtracted> _extractPackageSymbols(
     final ownImports =
         importsFor(fileSurface.filePath, fileSurface.ownerPackage) ??
         const _FileImports([], {});
-    final effectiveImports = fileSurface.partParents.isEmpty
+    final ancestorPaths = _collectPartAncestors(fileSurface, surface.files);
+    final effectiveImports = ancestorPaths.isEmpty
         ? ownImports
         : _mergeImports([
             ownImports,
-            for (final parentPath in fileSurface.partParents)
+            for (final parentPath in ancestorPaths)
               ?importsFor(
                 parentPath,
                 surface.files[parentPath]?.ownerPackage ??
@@ -639,6 +783,9 @@ void _extractFromUnit({
   required List<String> Function(String symbolName) resolveConditions,
   required void Function(ApiSymbol symbol) onSymbol,
 }) {
+  final templates = hasMacroDirective(source)
+      ? collectDocTemplates(unit)
+      : const <String, String>{};
   for (final declaration in unit.declarations) {
     _extractDeclaration(
       package: package,
@@ -647,6 +794,7 @@ void _extractFromUnit({
       unit: unit,
       declaration: declaration,
       imports: imports,
+      templates: templates,
       resolveEntries: resolveEntries,
       resolveConditions: resolveConditions,
       onSymbol: onSymbol,
@@ -661,6 +809,7 @@ void _extractDeclaration({
   required CompilationUnit unit,
   required CompilationUnitMember declaration,
   required _FileImports imports,
+  required Map<String, String> templates,
   required List<String> Function(String symbolName) resolveEntries,
   required List<String> Function(String symbolName) resolveConditions,
   required void Function(ApiSymbol symbol) onSymbol,
@@ -683,6 +832,7 @@ void _extractDeclaration({
         implementsClause: declaration.implementsClause,
       ),
       imports: imports,
+      templates: templates,
       resolveEntries: resolveEntries,
       resolveConditions: resolveConditions,
       onSymbol: onSymbol,
@@ -724,6 +874,7 @@ void _extractDeclaration({
         signature: declaration,
         annotated: declaration,
         imports: imports,
+        templates: templates,
       ),
     );
     return;
@@ -746,6 +897,7 @@ void _extractDeclaration({
         ...supertypeNames(implementsClause: declaration.implementsClause),
       ],
       imports: imports,
+      templates: templates,
       resolveEntries: resolveEntries,
       resolveConditions: resolveConditions,
       onSymbol: onSymbol,
@@ -774,6 +926,7 @@ void _extractDeclaration({
             named.name.lexeme,
       ],
       imports: imports,
+      templates: templates,
       resolveEntries: resolveEntries,
       resolveConditions: resolveConditions,
       onSymbol: onSymbol,
@@ -796,6 +949,7 @@ void _extractDeclaration({
         implementsClause: declaration.implementsClause,
       ),
       imports: imports,
+      templates: templates,
       resolveEntries: resolveEntries,
       resolveConditions: resolveConditions,
       onSymbol: onSymbol,
@@ -841,6 +995,7 @@ void _extractDeclaration({
         signature: declaration,
         annotated: declaration,
         imports: imports,
+        templates: templates,
       ),
     );
     return;
@@ -874,6 +1029,7 @@ void _extractDeclaration({
         signature: declaration,
         annotated: declaration,
         imports: imports,
+        templates: templates,
       ),
     );
     return;
@@ -912,6 +1068,7 @@ void _extractDeclaration({
         signature: declaration,
         annotated: declaration,
         imports: imports,
+        templates: templates,
       ),
     );
     return;
@@ -953,6 +1110,7 @@ void _extractDeclaration({
           signature: declaration,
           annotated: declaration,
           imports: imports,
+          templates: templates,
         ),
       );
     }
@@ -971,6 +1129,7 @@ void _emitTypeSymbol({
   required String kind,
   required List<String> supertypes,
   required _FileImports imports,
+  required Map<String, String> templates,
   required List<String> Function(String symbolName) resolveEntries,
   required List<String> Function(String symbolName) resolveConditions,
   required void Function(ApiSymbol symbol) onSymbol,
@@ -1002,6 +1161,7 @@ void _emitTypeSymbol({
       signature: declaration,
       annotated: declaration,
       imports: imports,
+      templates: templates,
     ),
   );
 }
@@ -1021,11 +1181,13 @@ ApiSymbol _buildNode({
   required AstNode signature,
   required AnnotatedNode annotated,
   required _FileImports imports,
+  required Map<String, String> templates,
 }) {
   final collected = SignatureTypes.collect(
     signature,
     prefixToPackage: imports.prefixToPackage,
   );
+  final restriction = extractRestrictionTags(annotated);
   return ApiSymbol(
     name: name,
     kind: kind,
@@ -1033,16 +1195,40 @@ ApiSymbol _buildNode({
     entries: entries,
     path: path,
     line: unit.lineInfo.getLocation(lineAt).lineNumber,
-    header: header,
+    header: restriction.isEmpty ? header : '$restriction$header',
     members: members,
     supertypes: supertypes,
     references: collected.references,
     importedPackages: imports.importedPackages,
     prefixedTargets: collected.prefixedTargets,
     conditions: conditions,
-    doc: extractDocSummary(annotated),
+    doc: extractDocSummary(annotated, templates: templates),
     deprecated: extractDeprecated(annotated),
   );
+}
+
+List<String> _collectPartAncestors(
+  FileSurface fileSurface,
+  Map<String, FileSurface> allFiles,
+) {
+  if (fileSurface.partParents.isEmpty) {
+    return const [];
+  }
+  final visited = <String>{fileSurface.filePath};
+  final result = <String>[];
+  final queue = Queue<String>.of(fileSurface.partParents);
+  while (queue.isNotEmpty) {
+    final parentPath = queue.removeFirst();
+    if (!visited.add(parentPath)) {
+      continue;
+    }
+    result.add(parentPath);
+    final parentSurface = allFiles[parentPath];
+    if (parentSurface != null) {
+      queue.addAll(parentSurface.partParents);
+    }
+  }
+  return result;
 }
 
 final class _FileImports {
@@ -1061,26 +1247,47 @@ _FileImports _collectImports(
   final conflictingPrefixes = <String>{};
   for (final directive in unit.directives) {
     if (directive is ImportDirective) {
-      final uri = directive.uri.stringValue;
-      if (uri == null || uri.startsWith('dart:')) {
-        continue;
-      }
-      final String targetPkg;
-      if (uri.startsWith('package:')) {
-        final slash = uri.indexOf('/');
-        if (slash < 0) {
+      final uriNodes = <StringLiteral>[
+        directive.uri,
+        for (final cfg in directive.configurations) cfg.uri,
+      ];
+      final targetPkgs = <String>{};
+      for (final uriNode in uriNodes) {
+        final uri = uriNode.stringValue;
+        if (uri == null || uri.isEmpty) {
           continue;
         }
-        targetPkg = uri.substring('package:'.length, slash);
-        if (targetPkg != currentPackage) {
-          imported.add(targetPkg);
+        if (uri.startsWith('dart:')) {
+          targetPkgs.add(uri);
+          continue;
         }
-      } else {
-        targetPkg = currentPackage;
+        if (uri.startsWith('package:')) {
+          final slash = uri.indexOf('/');
+          if (slash <= 'package:'.length) {
+            continue;
+          }
+          final targetPkg = uri.substring('package:'.length, slash);
+          if (targetPkg != currentPackage) {
+            imported.add(targetPkg);
+          }
+          targetPkgs.add(targetPkg);
+        } else {
+          targetPkgs.add(currentPackage);
+        }
       }
       final prefix = directive.prefix?.name;
-      if (prefix != null) {
-        _recordPrefix(prefixes, conflictingPrefixes, prefix, targetPkg);
+      if (prefix != null && targetPkgs.isNotEmpty) {
+        if (targetPkgs.length == 1) {
+          _recordPrefix(
+            prefixes,
+            conflictingPrefixes,
+            prefix,
+            targetPkgs.single,
+          );
+        } else {
+          conflictingPrefixes.add(prefix);
+          prefixes.remove(prefix);
+        }
       }
     }
   }

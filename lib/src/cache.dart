@@ -1,17 +1,18 @@
 /// Per-package global disk cache for parsed [ApiSymbol]s.
 library;
 
-import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'cache_codec.dart';
 import 'model.dart';
 import 'packages.dart';
 import 'paths.dart';
 
-/// Cache schema version; bump whenever symbol extraction or format changes.
-const cacheVersion = 2;
+/// Active binary cache schema version.
+const cacheVersion = 1;
 
+final _safeNamePattern = RegExp('[^a-zA-Z0-9_-]');
 var _tmpCounter = 0;
 
 /// Returns the default per-user global cache directory.
@@ -49,11 +50,11 @@ String packageStamp(ResolvedPackage pkg) {
   return 'local:${_dirStamp(Directory(pkg.libPath))}';
 }
 
-/// File path for a package's cache JSON inside [cacheDir].
+/// File path for a package's cache binary inside [cacheDir].
 String cacheFilePath(String cacheDir, String packageName, String rootPath) {
-  final safeName = packageName.replaceAll(RegExp('[^a-zA-Z0-9_-]'), '_');
+  final safeName = packageName.replaceAll(_safeNamePattern, '_');
   final hash = _hash64Hex(rootPath);
-  return '$cacheDir${Platform.pathSeparator}${safeName}_$hash.json';
+  return '$cacheDir${Platform.pathSeparator}${safeName}_$hash.bin';
 }
 
 /// Cached payload for one package before cross-package merging.
@@ -87,10 +88,10 @@ final class CacheInfo {
   /// Active cache schema version.
   final int version;
 
-  /// Number of `.json` package cache files present.
+  /// Number of `.bin` package cache files present.
   final int fileCount;
 
-  /// Total byte size across `.json` cache files.
+  /// Total byte size across `.bin` cache files.
   final int totalBytes;
 }
 
@@ -109,7 +110,7 @@ CacheInfo inspectCache(String cacheDir) {
   var bytes = 0;
   try {
     for (final entity in dir.listSync()) {
-      if (entity is File && entity.path.endsWith('.json')) {
+      if (entity is File && entity.path.endsWith('.bin')) {
         try {
           bytes += entity.lengthSync();
           count++;
@@ -129,7 +130,7 @@ CacheInfo inspectCache(String cacheDir) {
   );
 }
 
-/// Deletes all `.json` and leftover `.tmp` cache files in [cacheDir] and
+/// Deletes all `.bin` and leftover `.tmp` cache files in [cacheDir] and
 /// returns the number of removed files.
 int clearCache(String cacheDir) {
   final dir = Directory(cacheDir);
@@ -140,7 +141,7 @@ int clearCache(String cacheDir) {
   try {
     for (final entity in dir.listSync()) {
       if (entity is File &&
-          (entity.path.endsWith('.json') || entity.path.endsWith('.tmp'))) {
+          (entity.path.endsWith('.bin') || entity.path.endsWith('.tmp'))) {
         try {
           entity.deleteSync();
           removed++;
@@ -157,54 +158,30 @@ int clearCache(String cacheDir) {
 
 /// Reads cached symbols for [pkg] if present and fresh (including any
 /// re-exported packages whose files contribute symbols).
+///
+/// Pass [includeDetails] as `false` for commands such as `dlens map` and
+/// `dlens tree` to skip decoding signatures, members, doc comments, and type
+/// references.
 CachedPackage? readPackageCache(
   String cacheDir,
   ResolvedPackage pkg,
-  Map<String, ResolvedPackage> allPackages,
-) {
+  Map<String, ResolvedPackage> allPackages, {
+  bool includeDetails = true,
+}) {
   final file = File(cacheFilePath(cacheDir, pkg.name, pkg.rootPath));
   if (!file.existsSync()) {
     return null;
   }
   try {
-    final Object? decoded = jsonDecode(file.readAsStringSync());
-    if (decoded case final Map<String, Object?> payload) {
-      if (payload['cacheVersion'] != cacheVersion ||
-          payload['package'] != pkg.name ||
-          payload['libPath'] != pkg.libPath ||
-          payload['stamp'] != packageStamp(pkg)) {
-        return null;
-      }
-      final reexported = <String>{};
-      if (payload['reexportedStamps'] case final Map<String, Object?> stamps) {
-        for (final entry in stamps.entries) {
-          final targetPkg = allPackages[entry.key];
-          if (targetPkg == null || entry.value != packageStamp(targetPkg)) {
-            return null;
-          }
-          reexported.add(entry.key);
-        }
-      } else {
-        return null;
-      }
-      if (payload['symbols'] case final List<Object?> items) {
-        final symbols = <ApiSymbol>[];
-        for (final item in items) {
-          if (item case final Map<String, Object?> json) {
-            symbols.add(ApiSymbol.fromJson(json));
-          } else {
-            return null;
-          }
-        }
-        return CachedPackage(
-          symbols: symbols,
-          reexportedPackages: reexported,
-        );
-      }
-    }
-    return null;
-  } on FormatException {
-    return null;
+    return decodePackageCache(
+      file.readAsBytesSync(),
+      expectedPackage: pkg.name,
+      expectedLibPath: pkg.libPath,
+      expectedStamp: packageStamp(pkg),
+      allPackages: allPackages,
+      stampOf: packageStamp,
+      includeDetails: includeDetails,
+    );
   } on FileSystemException {
     return null;
   }
@@ -216,24 +193,26 @@ void writePackageCache(
   String cacheDir,
   ResolvedPackage pkg,
   Map<String, String> reexportedStamps,
-  List<ApiSymbol> symbols,
-) {
+  List<ApiSymbol> symbols, {
+  String? stamp,
+}) {
   final file = File(cacheFilePath(cacheDir, pkg.name, pkg.rootPath));
   final isolateTag = identityHashCode(Isolate.current);
-  final tmpFile = File('${file.path}.$pid.$isolateTag.${_tmpCounter++}.tmp');
+  final micros = DateTime.now().microsecondsSinceEpoch;
+  final tmpFile = File(
+    '${file.path}.$pid.$isolateTag.$micros.${_tmpCounter++}.tmp',
+  );
   try {
     file.parent.createSync(recursive: true);
+    final encoded = encodePackageCache(
+      package: pkg.name,
+      libPath: pkg.libPath,
+      stamp: stamp ?? packageStamp(pkg),
+      reexportedStamps: reexportedStamps,
+      symbols: symbols,
+    );
     tmpFile
-      ..writeAsStringSync(
-        jsonEncode({
-          'cacheVersion': cacheVersion,
-          'package': pkg.name,
-          'libPath': pkg.libPath,
-          'stamp': packageStamp(pkg),
-          'reexportedStamps': reexportedStamps,
-          'symbols': [for (final symbol in symbols) symbol.toJson()],
-        }),
-      )
+      ..writeAsBytesSync(encoded)
       ..renameSync(file.path);
   } on FileSystemException {
     // Cache writes are best-effort optimizations; clean up temp file if left.
