@@ -53,8 +53,12 @@ String packageStamp(ResolvedPackage pkg) {
 /// File path for a package's cache binary inside [cacheDir].
 String cacheFilePath(String cacheDir, String packageName, String rootPath) {
   final safeName = packageName.replaceAll(_safeNamePattern, '_');
-  final hash = _hash64Hex(rootPath);
-  return '$cacheDir${Platform.pathSeparator}${safeName}_$hash.bin';
+  final normRoot = Platform.isWindows
+      ? normalizePath(rootPath).toLowerCase()
+      : normalizePath(rootPath);
+  final hash = _hash64Hex(normRoot);
+  return '${stripTrailingSep(normalizePath(cacheDir))}'
+      '${Platform.pathSeparator}${safeName}_$hash.bin';
 }
 
 /// Cached payload for one package before cross-package merging.

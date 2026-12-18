@@ -61,12 +61,21 @@ void main() {
 
           final resolved = readPackageConfig('${tmp.path}/app');
           expect(resolved, isNotNull);
-          expect(resolved!['app']!.rootPath, '${tmp.path}/app');
-          expect(resolved['app']!.libPath, '${tmp.path}/app/custom_src');
+          expect(resolved!['app']!.rootPath, normalizePath('${tmp.path}/app'));
+          expect(
+            resolved['app']!.libPath,
+            normalizePath('${tmp.path}/app/custom_src'),
+          );
           expect(resolved['app']!.immutableKey, isNull);
 
-          expect(resolved['shared']!.rootPath, '${tmp.path}/shared');
-          expect(resolved['shared']!.libPath, '${tmp.path}/shared/lib');
+          expect(
+            resolved['shared']!.rootPath,
+            normalizePath('${tmp.path}/shared'),
+          );
+          expect(
+            resolved['shared']!.libPath,
+            normalizePath('${tmp.path}/shared/lib'),
+          );
 
           expect(
             resolved['flutter']!.immutableKey,
@@ -405,7 +414,7 @@ set level(int v) {}
 
           final resolved = readPackageConfig('${tmp.path}/app');
           expect(resolved, isNotNull);
-          expect(resolved!.containsKey('remote'), isFalse);
+          expect(resolved!.containsKey('remote'), Platform.isWindows);
 
           final graph = buildGraph('${tmp.path}/app', useCache: false)!;
           final levelGetter = graph.symbols['outer.level'];

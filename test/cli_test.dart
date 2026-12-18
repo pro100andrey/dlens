@@ -87,7 +87,7 @@ void main() {
     test('runs map --out, show, search, tree, cache, and --verbose', () async {
       final tmp = Directory.systemTemp.createTempSync('dlens_cli_');
       try {
-        final cacheDir = '${tmp.path}/cache';
+        final cacheDir = '${tmp.path}${Platform.pathSeparator}cache';
         final outFile = '${tmp.path}/out/API.md';
 
         final mapOut = StringBuffer();
@@ -333,7 +333,10 @@ void main() {
         );
         final pathJson =
             jsonDecode(cacheOut.toString())! as Map<String, Object?>;
-        expect(pathJson['directory'], '${tmp.path}/rel_cache');
+        expect(
+          pathJson['directory'],
+          '${tmp.path}${Platform.pathSeparator}rel_cache',
+        );
 
         cacheOut.clear();
         expect(
@@ -357,7 +360,10 @@ void main() {
         );
         final clearJson =
             jsonDecode(cacheOut.toString())! as Map<String, Object?>;
-        expect(clearJson['directory'], '${tmp.path}/rel_cache');
+        expect(
+          clearJson['directory'],
+          '${tmp.path}${Platform.pathSeparator}rel_cache',
+        );
         expect(clearJson['removed'], 0);
 
         // End-of-options `--` separator works on show and search.
@@ -422,14 +428,19 @@ void main() {
     });
 
     test('end-to-end bin/dlens.dart invocation works', () {
-      final result = Process.runSync('dart', [
-        'run',
-        'bin/dlens.dart',
-        'show',
-        'runCliAsync',
-        '--self',
-        '--no-cache',
-      ]);
+      final result = Process.runSync(
+        'dart',
+        [
+          'run',
+          'bin/dlens.dart',
+          'show',
+          'runCliAsync',
+          '--self',
+          '--no-cache',
+        ],
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      );
       expect(result.exitCode, 0, reason: '${result.stderr}');
       expect(
         '${result.stdout}',

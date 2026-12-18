@@ -105,6 +105,9 @@ void main() {
               '${tmp.path}/.pub-cache/hosted/pub.dev/pub_pkg-1.0.0';
           final localPkgDir = '${tmp.path}/local_pkg';
           final umbrellaDir = '${tmp.path}/umbrella';
+          final pubPkgUri = Uri.directory(pubPkgDir).toString();
+          final localPkgUri = Uri.directory(localPkgDir).toString();
+          final umbrellaUri = Uri.directory(umbrellaDir).toString();
           _writeFile(
             '${tmp.path}/app/.dart_tool/package_config.json',
             '''
@@ -112,9 +115,9 @@ void main() {
   "configVersion": 2,
   "packages": [
     {"name": "app", "rootUri": "../", "packageUri": "lib/"},
-    {"name": "pub_pkg", "rootUri": "$pubPkgDir", "packageUri": "lib/"},
-    {"name": "local_pkg", "rootUri": "$localPkgDir", "packageUri": "lib/"},
-    {"name": "umbrella", "rootUri": "$umbrellaDir", "packageUri": "lib/"}
+    {"name": "pub_pkg", "rootUri": "$pubPkgUri", "packageUri": "lib/"},
+    {"name": "local_pkg", "rootUri": "$localPkgUri", "packageUri": "lib/"},
+    {"name": "umbrella", "rootUri": "$umbrellaUri", "packageUri": "lib/"}
   ]
 }
 ''',
@@ -212,9 +215,9 @@ dependencies:
   "configVersion": 2,
   "packages": [
     {"name": "app", "rootUri": "../", "packageUri": "lib/"},
-    {"name": "pub_pkg", "rootUri": "$pubPkgDir", "packageUri": "lib/"},
-    {"name": "local_pkg", "rootUri": "$localPkgDir", "packageUri": "alt_lib/"},
-    {"name": "umbrella", "rootUri": "$umbrellaDir", "packageUri": "lib/"}
+    {"name": "pub_pkg", "rootUri": "$pubPkgUri", "packageUri": "lib/"},
+    {"name": "local_pkg", "rootUri": "$localPkgUri", "packageUri": "alt_lib/"},
+    {"name": "umbrella", "rootUri": "$umbrellaUri", "packageUri": "lib/"}
   ]
 }
 ''',
@@ -338,6 +341,7 @@ dependencies:
       try {
         final cacheDir = '${tmp.path}/cache';
         final pkgDir = '${tmp.path}/pkg';
+        final pkgUri = Uri.directory(pkgDir).toString();
         _writeFile(
           '${tmp.path}/app/.dart_tool/package_config.json',
           '''
@@ -345,7 +349,7 @@ dependencies:
   "configVersion": 2,
   "packages": [
     {"name": "app", "rootUri": "../", "packageUri": "lib/"},
-    {"name": "pkg", "rootUri": "$pkgDir", "packageUri": "lib/"}
+    {"name": "pkg", "rootUri": "$pkgUri", "packageUri": "lib/"}
   ]
 }
 ''',

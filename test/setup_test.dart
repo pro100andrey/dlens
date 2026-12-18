@@ -291,7 +291,7 @@ old instructions
     test('README.md managed block stays in sync, fenced markers are ignored, '
         'and --remove --dry-run reports empty deletion', () {
       expect(
-        File('README.md').readAsStringSync(),
+        File('README.md').readAsStringSync().replaceAll('\r\n', '\n'),
         contains(renderSetupBlock()),
       );
 
